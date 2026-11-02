@@ -333,7 +333,8 @@ export function activate(context: vscode.ExtensionContext) {
 	});
 
 	// --- 利用率モニター ---
-	const usageMonitor = new UsageMonitor();
+	// v0.6.5: 計測結果を globalStorage に置いて全ウィンドウで共有する（3 ウィンドウ開いても API 呼び出しは間隔あたり約 1 回）
+	const usageMonitor = new UsageMonitor(context.globalStorageUri.fsPath);
 	context.subscriptions.push(usageMonitor);
 
 	// 利用率モニターの起動（設定に応じて）
@@ -515,7 +516,8 @@ export function activate(context: vscode.ExtensionContext) {
 				});
 				if (chosen) {
 					await cfgUsage.update('statusBarStyle', chosen.value, vscode.ConfigurationTarget.Global);
-					await usageMonitor.refresh();
+					// v0.6.5: 表示の切替だけなので API は呼ばず、最後の結果で描き直す
+					await usageMonitor.rerender();
 					vscode.window.showInformationMessage(`表示スタイルを「${styleLabels[chosen.value]}」に切替しました`);
 				}
 			}
@@ -556,7 +558,8 @@ export function activate(context: vscode.ExtensionContext) {
 			e.affectsConfiguration('claudeManager.usage.statusBarStyle') ||
 			e.affectsConfiguration('claudeManager.usage.show5dColumns')
 		) {
-			void usageMonitor.refresh();
+			// v0.6.5: 表示設定の変更では API を呼ばない（最後の結果で描き直す）
+			void usageMonitor.rerender();
 		}
 		// v0.5.17 §4-6 / §4-12: セッション表示・タブバー・description 設定の変更を反映
 		if (
