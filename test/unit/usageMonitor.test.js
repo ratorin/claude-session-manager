@@ -29,7 +29,8 @@ Module._load = function (request, parent, isMain) {
 
 const um = require(path.join(REPO, 'out', 'utils', 'usageMonitor'));
 
-// 2026-11-03 に claude-haiku-4-5-20251001 で実測した HTTP 200 のヘッダ（5 時間枠が無い）
+// 2026-11-03 に claude-haiku-4-5-20251001 で実測した HTTP 200 のヘッダ
+// （5 時間枠が無い。Ultra プランでは 5 時間枠が廃止されているため — v0.6.6 で判明）
 const REAL_200_HEADERS = {
 	'anthropic-ratelimit-unified-overage-status': 'rejected',
 	'anthropic-ratelimit-unified-representative-claim': 'seven_day',
@@ -190,4 +191,43 @@ test('UM13 x-should-retry: true が付いた 429 でも、利用率ヘッダが�
 	assert.equal(um.claimLabel('five_hour'), '5時間枠');
 	assert.equal(um.claimLabel('seven_day'), '7日間枠');
 	assert.equal(um.claimLabel(undefined), '不明');
+});
+
+test('UM14 v0.6.6 5 時間枠のツールチップ: ヘッダ無しは「Ultra では廃止」、ヘッダありは従来どおり利用率', () => {
+	const absent = um.parseUsageResponse(200, REAL_200_HEADERS);
+	const text = um.describeFiveHourWindow(absent.data.usage5h, absent.data.reset5h);
+	assert.equal(text, um.FIVE_HOUR_ABSENT_TEXT);
+	assert.match(text, /Ultra/);
+	assert.match(text, /廃止/);
+	assert.doesNotMatch(text, /情報なし|データなし/, '取得漏れではなくプラン仕様で無いことが分かる文言');
+	// 他のプラン（ヘッダあり）は従来どおり
+	const now = Math.floor(Date.now() / 1000);
+	assert.match(um.describeFiveHourWindow(21, now + 3600), /^21%（リセット \d{2}:\d{2}・あと /);
+	assert.equal(um.describeFiveHourWindow(0, 0), '0%', '0% は「無し」と区別して 0% のまま');
+});
+
+test('UM15 v0.6.6 5 時間枠が無いときは警告色の判定対象から外れる', () => {
+	const absent = um.parseUsageResponse(200, REAL_200_HEADERS).data;
+	assert.deepEqual(um.alertUsages(absent, true), [9], '7 日枠だけ（-1 の 5 時間枠を含めない）');
+	const both = { ...absent, usage5h: 85 };
+	assert.deepEqual(um.alertUsages(both, true), [85, 9], 'ヘッダがあれば 5 時間枠も対象');
+	const with5d = { ...absent, usageOpus5d: 40 };
+	assert.deepEqual(um.alertUsages(with5d, true), [9, 40]);
+	assert.deepEqual(um.alertUsages(with5d, false), [9], 'show5d=false なら 5d 列は対象外');
+	// max-only 表示も存在しない 5 時間枠を選ばない
+	assert.match(um.formatUsageText(absent, true, 'max-only'), /^7d 9% /);
+});
+
+test('UM16 v0.6.6 上限到達（429）で代表枠も利用率も無いときは、存在しない 5 時間枠ではなく 7 日枠を 100% にする', () => {
+	const r = um.parseUsageResponse(429, { 'anthropic-ratelimit-unified-status': 'rejected' });
+	assert.equal(r.kind, 'ok');
+	assert.equal(r.data.limitReached, true);
+	assert.equal(r.data.usage7d, 100, '7 日枠（全プランにある）を 100%');
+	assert.equal(r.data.usage5h, -1, '応答に無い 5 時間枠は -1 のまま');
+	// 5 時間枠が応答にあるプランでは従来どおり 5 時間枠を 100% に
+	const r2 = um.parseUsageResponse(429, {
+		'anthropic-ratelimit-unified-status': 'rejected',
+		'anthropic-ratelimit-unified-5h-utilization': '0.8',
+	});
+	assert.equal(r2.data.usage5h, 100);
 });

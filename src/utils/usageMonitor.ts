@@ -6,7 +6,9 @@ import * as vscode from 'vscode';
 
 // 利用率データ
 export interface UsageData {
-	usage5h: number;    // 5時間利用率（%）。v0.6.5: 応答に 5 時間枠が無いときは -1（= 不明。0% とは表示しない）
+	usage5h: number;    // 5時間利用率（%）。応答に 5 時間枠が無いときは -1（0% とは表示しない）。
+	                    //   Ultra プランでは 5 時間枠が廃止されヘッダが返らない（v0.6.6 で判明）
+
 	usage7d: number;    // 7日利用率（%）。v0.6.5: 応答に無いときは -1
 	reset5h: number;    // 5時間リセット時刻（Unix秒）
 	reset7d: number;    // 7日リセット時刻（Unix秒）
@@ -203,9 +205,12 @@ export function parseUsageResponse(statusCode: number, headers: HeaderBag, now: 
 		return { ...base, kind: 'no-data', data: null, detail: 'レスポンスヘッダーに利用率情報なし' };
 	}
 
-	// 上限到達（429 + ヘッダ）なのにどの枠も 100% 未満なら、代表枠（不明なら 5 時間枠 → 7 日枠）を 100% とみなす
+	// 上限到達（429 + ヘッダ）なのにどの枠も 100% 未満なら、代表枠を 100% とみなす。
+	// 代表枠が不明なら、応答にある 5 時間枠 → 無ければ 7 日枠。
+	// v0.6.6: 5 時間枠が応答に無いとき（Ultra プランでは 5 時間枠そのものが廃止）は、存在しない 5 時間枠を
+	//   100% にせず 7 日枠に倒す（旧: 5h・7d とも無いと 5h を 100% にしていた）。
 	if (limitReached && Math.max(...windows) < 100) {
-		const field = CLAIM_TO_USAGE_FIELD[representativeClaim] ?? (data.usage5h >= 0 || data.usage7d < 0 ? 'usage5h' : 'usage7d');
+		const field = CLAIM_TO_USAGE_FIELD[representativeClaim] ?? (data.usage5h >= 0 ? 'usage5h' : 'usage7d');
 		data[field] = 100;
 	}
 
@@ -306,6 +311,32 @@ function describeWindow(usage: number, reset: number): string {
 	return `${fmtPct(usage)}%（リセット ${formatResetClock(reset)}・あと ${formatTimeRemaining(reset)}）`;
 }
 
+/**
+ * v0.6.6: 5 時間枠のツールチップ文言。
+ * Ultra プランでは 5 時間枠（5 時間ごとのリセット）が廃止され、API も 5 時間枠のヘッダを返さない。
+ * 他のプランでは返るので、ヘッダがあれば従来どおり利用率とリセット時刻を出す。
+ * ※ プランはここでは判定しない（認証ファイルの区分名と「Ultra」の対応が確かでないため）。
+ */
+export const FIVE_HOUR_ABSENT_TEXT = 'なし（Ultra プランでは 5 時間枠が廃止されています）';
+export function describeFiveHourWindow(usage: number, reset: number): string {
+	return usage < 0 ? FIVE_HOUR_ABSENT_TEXT : describeWindow(usage, reset);
+}
+
+/**
+ * 警告色（80% / 95%）の判定に使う利用率の一覧。
+ * 応答に無い枠（-1。Ultra の 5 時間枠など）は含めない。
+ */
+export function alertUsages(data: UsageData, show5d: boolean): number[] {
+	const list = [data.usage5h, data.usage7d].filter((u) => u >= 0);
+	if (show5d) {
+		for (const c of USAGE_MULTIDAY_COLUMNS) {
+			const u = c.getUsage(data);
+			if (u >= 0) { list.push(u); }
+		}
+	}
+	return list;
+}
+
 // パーセント値をフォーマット（整数なら小数点なし、小数なら1桁）
 function fmtPct(v: number): string {
 	return v % 1 === 0 ? `${v}` : v.toFixed(1);
@@ -337,7 +368,7 @@ export type StatusBarStyle = 'full' | 'compact' | 'max-only';
  * 利用率の表示テキストを生成（T2.23 / v0.5.17 §4-2）
  * show5d=true:  "5% 4.5h / S 3% 5d20h / O 20% 5d10h"
  * show5d=false: "5% 4.5h / 7% 7d"
- * v0.6.5: 5 時間枠が応答に無い（-1）ときはその枠を出さず、7 日枠に「7d」ラベルを付ける
+ * v0.6.5: 5 時間枠が応答に無い（-1。Ultra プランでは 5 時間枠が廃止）ときはその枠を出さず、7 日枠に「7d」ラベルを付ける
  *         例: "7d 9% 6d10h"（0% と誤表示しない）
  * style:
  *   - 'full'     : 現状維持（%表記 + リセット時刻）
@@ -739,14 +770,8 @@ export class UsageMonitor implements vscode.Disposable {
 		const overageText = formatOverageText(data);
 		this.statusBarItem.text = `$(dashboard) ${formatUsageText(data, show5d, style)}${overageText ? ` ｜ ${overageText}` : ''}`;
 
-		// 警告色の判定（5h / 7d / 5d の最大値で判定。-1 = 不明は除外）
-		const candidates = [data.usage5h, data.usage7d].filter((u) => u >= 0);
-		if (show5d) {
-			for (const c of USAGE_MULTIDAY_COLUMNS) {
-				const u = c.getUsage(data);
-				if (u >= 0) { candidates.push(u); }
-			}
-		}
+		// 警告色の判定（5h / 7d / 5d の最大値で判定。応答に無い枠 = -1 は除外）
+		const candidates = alertUsages(data, show5d);
 		const maxUsage = candidates.length > 0 ? Math.max(...candidates) : 0;
 		if (data.limitReached || maxUsage >= 95) {
 			this.statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
@@ -761,7 +786,7 @@ export class UsageMonitor implements vscode.Disposable {
 			tooltipLines.push(`⛔ 利用上限に到達しています（HTTP 429・代表枠: ${claimLabel(data.representativeClaim)}）`, '');
 		}
 		tooltipLines.push(
-			`5時間枠: ${describeWindow(data.usage5h, data.reset5h)}`,
+			`5時間枠: ${describeFiveHourWindow(data.usage5h, data.reset5h)}`,
 			`7日間枠: ${describeWindow(data.usage7d, data.reset7d)}`,
 		);
 		// v0.5.17 §4-2: 5d 列を USAGE_MULTIDAY_COLUMNS 経由に統一（Fable 5d 等が追加された際も自動対応）
