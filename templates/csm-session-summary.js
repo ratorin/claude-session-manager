@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// CSM-VERSION: 0.6.7
 /**
  * CSM session-summary.js — Stop フック用スクリプト
  *
@@ -23,16 +24,25 @@ const CLAUDE_DIR = path.join(HOME, '.claude');
 const DATA_FILE = path.join(CLAUDE_DIR, 'session-manager.json');
 const PROJECTS_DIR = path.join(CLAUDE_DIR, 'projects');
 const TAIL_SIZE = 48 * 1024; // 48KB
-const LOCK_TIMEOUT_MS = 5000;
-const LOCK_POLL_MS = 100;
+// v0.6.7: 拡張機能（dataStore.ts）と同じロックファイル・同じ形式を使う（旧 .summary.lock は拡張と排他できなかった）
+const LOCK_FILE = DATA_FILE + '.lock';
+const LOCK_STALE_MS = 15000;
+const LOCK_TIMEOUT_MS = 20000; // stale 判定より長く待つ（落ちた持ち主のロックを回収できるまで）
+const LOCK_EMPTY_STALE_MS = 3000; // 中身が空のロック（作成直後に落ちた）はこれで回収
+const RECLAIM_GUARD_STALE_MS = 5000;
+const LOCK_POLL_MS = 50;
+const READ_RETRIES = 5;
+const READ_RETRY_DELAY_MS = 40;
 const CLAUDE_TIMEOUT_MS = 90000; // 90秒
 
 // ── stdin パススルー（同期） ──────────────────
 let stdinData = '';
-try {
-	stdinData = fs.readFileSync(0, 'utf8');
-} catch (e) { /* stdin読み取り失敗 */ }
-process.stdout.write(stdinData);
+if (require.main === module) {
+	try {
+		stdinData = fs.readFileSync(0, 'utf8');
+	} catch (e) { /* stdin読み取り失敗 */ }
+	process.stdout.write(stdinData);
+}
 
 // ── セッションIDを取得 ─────────────────────
 function extractSessionId() {
@@ -181,7 +191,8 @@ function generateSummaryWithClaude(content) {
 			encoding: 'utf-8',
 			timeout: CLAUDE_TIMEOUT_MS,
 			windowsHide: true,
-			env: Object.assign({}, process.env),
+			// サブプロセス識別フラグ（ECC の session-end.js がこれを見てスキップする）
+			env: Object.assign({}, process.env, { ECC_SUMMARY_SUBPROCESS: '1' }),
 		});
 
 		if (result.status === 0 && result.stdout && result.stdout.trim()) {
@@ -244,44 +255,219 @@ function generateFallbackSummary(jsonlPath) {
 	return 'タスク: ' + firstUserMsg + '\n変更: ' + files + ' (ツール: ' + tools + ')\n最終: ' + lastUserMsg;
 }
 
-// ── ロック（同期版） ──────────────────────
-function acquireLockSync(lockPath) {
-	const maxWait = Date.now() + LOCK_TIMEOUT_MS;
-	while (true) {
+// ── 同期スリープ ──────────────────────
+function sleepSync(ms) {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// ── 構造チェック（拡張機能 dataStore.ts の validateManagerData と同じ基準） ──
+function isPlainObject(v) {
+	return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function validateManagerData(value) {
+	if (!isPlainObject(value)) return 'トップレベルがオブジェクトではない';
+	var arrayKeys = ['bookmarks', 'taskLogs', 'agents'];
+	var objectKeys = ['tags', 'customNames', 'notes', 'agentSessions', 'hookSettings'];
+	for (var i = 0; i < arrayKeys.length; i++) {
+		if (value[arrayKeys[i]] !== undefined && !Array.isArray(value[arrayKeys[i]])) return arrayKeys[i] + ' が配列ではない';
+	}
+	for (var j = 0; j < objectKeys.length; j++) {
+		if (value[objectKeys[j]] !== undefined && !isPlainObject(value[objectKeys[j]])) return objectKeys[j] + ' がオブジェクトではない';
+	}
+	return null;
+}
+
+// ── 厳格な読み込み（v0.6.7） ─────────────────
+// 無い（ENOENT）ときだけ null。parse 失敗・0 バイト・EBUSY 等は少し待って再試行し、駄目なら例外。
+// 書き込み途中のファイルを読んで「空」と誤認したまま保存しないため。
+function readDataStrictSync() {
+	var lastError = '';
+	for (var attempt = 0; attempt <= READ_RETRIES; attempt++) {
+		if (attempt > 0) sleepSync(READ_RETRY_DELAY_MS * attempt);
+		var raw;
 		try {
-			const lockData = JSON.stringify({
-				pid: process.pid,
-				createdAt: new Date().toISOString()
-			});
-			fs.writeFileSync(lockPath, lockData, { flag: 'wx' });
-			return true;
+			raw = fs.readFileSync(DATA_FILE, 'utf-8');
 		} catch (e) {
-			if (e.code === 'EEXIST') {
-				try {
-					const lock = JSON.parse(fs.readFileSync(lockPath, 'utf-8'));
-					let alive = false;
-					try { process.kill(lock.pid, 0); alive = true; } catch (e2) { /* dead */ }
-					const age = Date.now() - new Date(lock.createdAt).getTime();
-					if (!alive || age > LOCK_TIMEOUT_MS) {
-						try { fs.unlinkSync(lockPath); } catch (e3) { /* ignore */ }
-						continue;
-					}
-				} catch (e2) {
-					try { fs.unlinkSync(lockPath); } catch (e3) { /* ignore */ }
-					continue;
-				}
-				if (Date.now() >= maxWait) return false;
-				// 短いスリープ代替
-				spawnSync('node', ['-e', ''], { timeout: LOCK_POLL_MS });
-				continue;
+			if (e && e.code === 'ENOENT') return null;
+			lastError = (e && e.code) || String(e);
+			continue;
+		}
+		if (raw.charCodeAt(0) === 0xFEFF) raw = raw.slice(1);
+		if (!raw.trim()) { lastError = 'EEMPTY'; continue; }
+		var parsed;
+		try {
+			parsed = JSON.parse(raw);
+		} catch (e) {
+			lastError = 'EPARSE';
+			continue;
+		}
+		var problem = validateManagerData(parsed);
+		if (!problem) return parsed;
+		lastError = 'EINVALID: ' + problem;
+	}
+	throw new Error('session-manager.json を読み込めません（' + lastError + '）');
+}
+
+// ── アトミック書き込み（v0.6.7） ─────────────────
+// 一時ファイルに書いて rename。読み手が途中の内容（空ファイル）を見ない。
+function writeFileAtomicSync(filePath, content) {
+	var tmp = filePath + '.tmp-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+	try {
+		var fd = fs.openSync(tmp, 'wx');
+		try {
+			fs.writeFileSync(fd, content, 'utf-8');
+			fs.fsyncSync(fd);
+		} finally {
+			fs.closeSync(fd);
+		}
+		for (var attempt = 0; ; attempt++) {
+			try {
+				fs.renameSync(tmp, filePath);
+				return;
+			} catch (e) {
+				var transient = e && (e.code === 'EPERM' || e.code === 'EACCES' || e.code === 'EBUSY');
+				if (!transient || attempt >= 12) throw e;
+				sleepSync(20 * (attempt + 1));
 			}
-			return false;
+		}
+	} catch (e) {
+		try { fs.unlinkSync(tmp); } catch (e2) { /* 無ければよい */ }
+		throw e;
+	}
+}
+
+// ── ロック（同期版・拡張機能と共通の形式とファイル名） ──────────────
+function isProcessAlive(pid) {
+	try { process.kill(pid, 0); return true; } catch (e) { return !!(e && e.code === 'EPERM'); }
+}
+
+function readLockSnapshot(lockPath) {
+	var raw, mtimeMs;
+	try {
+		raw = fs.readFileSync(lockPath, 'utf-8');
+		mtimeMs = fs.statSync(lockPath).mtimeMs;
+	} catch (e) {
+		if (e && e.code === 'ENOENT') return null;
+		return { raw: '', mtimeMs: Date.now() };
+	}
+	var snap = { raw: raw, mtimeMs: mtimeMs };
+	try {
+		var info = JSON.parse(raw);
+		if (info && typeof info.pid === 'number') snap.pid = info.pid;
+		if (info && typeof info.createdAt === 'string' && isFinite(Date.parse(info.createdAt))) snap.createdAt = Date.parse(info.createdAt);
+		if (info && typeof info.host === 'string') snap.host = info.host;
+	} catch (e) { /* 書き込み途中のロック → mtime で判断 */ }
+	return snap;
+}
+
+function isStaleLock(snap) {
+	var age = Date.now() - (snap.createdAt || snap.mtimeMs);
+	// 中身が空・壊れている: 作成直後なら新しい。しばらく経っても空なら作成直後に落ちた
+	if (typeof snap.pid !== 'number') return age > LOCK_EMPTY_STALE_MS;
+	var sameHost = !snap.host || snap.host === os.hostname();
+	if (sameHost && !isProcessAlive(snap.pid)) return true;
+	return age > LOCK_STALE_MS;
+}
+
+// 持ち主が死んでいる／古すぎるロックだけを回収する。
+// 回収は <lock>.reclaim ガードで直列化する（同じ古いロックを見た 2 者の片方が取り直した新しいロックを、
+// もう片方が消して排他が破れるのを防ぐ。拡張機能 dataSafety.ts と同じ方式）
+function tryReclaimStaleLock(lockPath) {
+	var snap = readLockSnapshot(lockPath);
+	if (!snap) return true;
+	if (!isStaleLock(snap)) return false;
+	var guardPath = lockPath + '.reclaim';
+	try {
+		fs.closeSync(fs.openSync(guardPath, 'wx'));
+	} catch (e) {
+		if (e && e.code === 'EEXIST') {
+			try {
+				if (Date.now() - fs.statSync(guardPath).mtimeMs > RECLAIM_GUARD_STALE_MS) fs.unlinkSync(guardPath);
+			} catch (e2) { /* */ }
+		}
+		return false;
+	}
+	try {
+		var again = readLockSnapshot(lockPath);
+		if (!again) return true;
+		if (!isStaleLock(again)) return false;
+		try { fs.unlinkSync(lockPath); } catch (e) { if (!e || e.code !== 'ENOENT') return false; }
+		return true;
+	} finally {
+		try { fs.unlinkSync(guardPath); } catch (e) { /* */ }
+	}
+}
+
+// 取得できたらトークン（文字列）、できなければ null
+function acquireLockSync(lockPath) {
+	var token = process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
+	var body = JSON.stringify({
+		pid: process.pid,
+		createdAt: new Date().toISOString(),
+		host: os.hostname(),
+		owner: 'csm-session-summary',
+		token: token
+	});
+	var deadline = Date.now() + LOCK_TIMEOUT_MS;
+	while (true) {
+		var fd = null;
+		try {
+			fd = fs.openSync(lockPath, 'wx');
+			fs.writeFileSync(fd, body, 'utf-8');
+			fs.closeSync(fd);
+			return token;
+		} catch (e) {
+			if (fd !== null) {
+				// 作成はできたが書けなかった → 自分の空ロックを片付けてあきらめる
+				try { fs.closeSync(fd); } catch (e2) { /* */ }
+				try { fs.unlinkSync(lockPath); } catch (e2) { /* */ }
+				return null;
+			}
+			var code = e && e.code;
+			if (code !== 'EEXIST' && code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') return null;
+			if (code === 'EEXIST' && tryReclaimStaleLock(lockPath)) continue;
+			if (Date.now() >= deadline) return null;
+			sleepSync(LOCK_POLL_MS + Math.floor(Math.random() * LOCK_POLL_MS));
 		}
 	}
 }
 
-function releaseLock(lockPath) {
+// まだ自分のロックか（書き込み直前に確認する）
+function lockHeldBy(lockPath, token) {
+	try {
+		return fs.readFileSync(lockPath, 'utf-8').indexOf(token) >= 0;
+	} catch (e) {
+		return false;
+	}
+}
+
+// 自分のロックのときだけ消す
+function releaseLock(lockPath, token) {
+	if (!lockHeldBy(lockPath, token)) return;
 	try { fs.unlinkSync(lockPath); } catch (e) { /* ignore */ }
+}
+
+// ── 縮小チェック用 ─────────────────────
+function countEntries(v) {
+	if (Array.isArray(v)) return v.length;
+	if (v && typeof v === 'object') return Object.keys(v).length;
+	return 0;
+}
+
+function shapeOf(data) {
+	return {
+		bookmarks: countEntries(data.bookmarks),
+		tags: countEntries(data.tags),
+		customNames: countEntries(data.customNames),
+		notes: countEntries(data.notes),
+		agentSessions: countEntries(data.agentSessions)
+	};
+}
+
+// before より件数が減った区分の名前一覧
+function findShrunkSections(before, after) {
+	return Object.keys(before).filter(function(k) { return after[k] < before[k]; });
 }
 
 // ── メイン処理 ─────────────────────────
@@ -293,12 +479,16 @@ function main() {
 		return;
 	}
 
-	// 2. session-manager.json を読む
+	// 2. session-manager.json を読む（無い・読めないときは何もしない）
 	let data;
 	try {
-		data = JSON.parse(fs.readFileSync(DATA_FILE, 'utf-8'));
+		data = readDataStrictSync();
 	} catch (e) {
 		process.stderr.write('[session-summary] Cannot read session-manager.json. Skip.\n');
+		return;
+	}
+	if (!data) {
+		process.stderr.write('[session-summary] session-manager.json not found. Skip.\n');
 		return;
 	}
 
@@ -331,36 +521,57 @@ function main() {
 	}
 	if (!summary) return;
 
-	// 8. session-manager.json に書き込み（ロック付き）
-	const lockPath = DATA_FILE + '.summary.lock';
-	if (!acquireLockSync(lockPath)) {
+	// 8. session-manager.json に書き込み（拡張と共通のロック付き・アトミック書き込み）
+	const lockPath = LOCK_FILE;
+	const lockToken = acquireLockSync(lockPath);
+	if (!lockToken) {
 		process.stderr.write('[session-summary] Lock acquisition failed. Skip.\n');
 		return;
 	}
 
 	try {
-		// 最新データを再読み込み（他のフックとの競合回避）
+		// ロック内で最新データを読み直す（読めなければ保存しない）
 		try {
-			data = JSON.parse(fs.readFileSync(DATA_FILE, 'utf-8'));
-		} catch (e) { return; }
+			data = readDataStrictSync();
+		} catch (e) {
+			process.stderr.write('[session-summary] Cannot re-read session-manager.json. Skip.\n');
+			return;
+		}
+		if (!data) return;
 
-		data.notes = data.notes || {};
-		data.agentSessions = data.agentSessions || {};
+		const before = shapeOf(data);
 
 		// レース条件対策: 再チェック
-		const recheck = data.notes[sessionId] || '';
+		const notes = data.notes || {};
+		const recheck = notes[sessionId] || '';
 		const recheckIsAuto = recheck.startsWith('[自動要約]') || recheck.startsWith('[自動要約（簡易）]');
 		if (recheck.trim() && !recheckIsAuto) return;
 
 		const label = isAI ? '[自動要約]' : '[自動要約（簡易）]';
-		data.notes[sessionId] = label + '\n' + summary;
-		fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, '\t'), 'utf-8');
+		const nextNotes = Object.assign({}, notes);
+		nextNotes[sessionId] = label + '\n' + summary;
+		const next = Object.assign({}, data, { notes: nextNotes });
+
+		// 安全弁: メモを 1 件足す（または置き換える）だけなので、どの区分も減ってはいけない
+		const shrunk = findShrunkSections(before, shapeOf(next));
+		if (shrunk.length > 0) {
+			process.stderr.write('[session-summary] Shrink detected (' + shrunk.join(',') + '). Skip.\n');
+			return;
+		}
+
+		// 書き込み直前に所有を確認（長く止まっている間にロックを回収されていたら書かない）
+		if (!lockHeldBy(lockPath, lockToken)) {
+			process.stderr.write('[session-summary] Lock lost. Skip.\n');
+			return;
+		}
+		writeFileAtomicSync(DATA_FILE, JSON.stringify(next, null, '\t'));
+		data = next;
 		process.stderr.write('[session-summary] Summary saved: ' + sessionId.substring(0, 8) + '...\n');
 
 		// HISTORY.md に自動追記（エージェントに紐づいているセッションのみ）
 		try {
 			var agentName = null;
-			for (var name in data.agentSessions) {
+			for (var name in (data.agentSessions || {})) {
 				if (data.agentSessions[name] && data.agentSessions[name].sessionId === sessionId) {
 					agentName = name;
 					break;
@@ -380,12 +591,28 @@ function main() {
 			process.stderr.write('[session-summary] HISTORY.md error: ' + histErr.message + '\n');
 		}
 	} finally {
-		releaseLock(lockPath);
+		releaseLock(lockPath, lockToken);
 	}
 }
 
-try {
-	main();
-} catch (err) {
-	process.stderr.write('[session-summary] Error: ' + err.message + '\n');
+if (require.main === module) {
+	try {
+		main();
+	} catch (err) {
+		process.stderr.write('[session-summary] Error: ' + err.message + '\n');
+	}
+} else {
+	// 単体テスト用（フックとしての動作には影響しない）
+	module.exports = {
+		readDataStrictSync: readDataStrictSync,
+		writeFileAtomicSync: writeFileAtomicSync,
+		acquireLockSync: acquireLockSync,
+		releaseLock: releaseLock,
+		lockHeldBy: lockHeldBy,
+		validateManagerData: validateManagerData,
+		shapeOf: shapeOf,
+		findShrunkSections: findShrunkSections,
+		LOCK_FILE: LOCK_FILE,
+		DATA_FILE: DATA_FILE
+	};
 }

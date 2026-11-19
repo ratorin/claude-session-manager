@@ -205,7 +205,7 @@ export async function showSessionPreview(session: ParsedSession, context: vscode
 			if (!currentSession || !currentFullSession) { return; }
 			const sid = currentSession.id;
 			if (message.type === 'saveNote') {
-				await dataStore.setNote(sid, message.note);
+				try { await dataStore.setNote(sid, message.note); } catch { /* dataStore が通知済み（保存していない） */ }
 			} else if (message.type === 'addTag') {
 				const existingTags = Object.keys(await dataStore.getAllTags());
 				const NEW_TAG = '+ 新しいタグを作成...';
@@ -220,14 +220,14 @@ export async function showSessionPreview(session: ParsedSession, context: vscode
 					tagName = await vscode.window.showInputBox({ prompt: 'タグ名を入力' });
 				}
 				if (tagName) {
-					await dataStore.addTag(tagName, sid);
+					try { await dataStore.addTag(tagName, sid); } catch { return; /* dataStore が通知済み */ }
 					const updatedTags = await dataStore.getTagsForSession(sid);
 					const updatedNote = await dataStore.getNote(sid);
 					const updatedAgent = await dataStore.getAgentBySessionId(sid);
 					previewPanel!.webview.html = getSessionHtml(currentFullSession!, updatedNote, updatedTags, updatedAgent);
 				}
 			} else if (message.type === 'removeTag') {
-				await dataStore.removeTagFromSession(message.tag, sid);
+				try { await dataStore.removeTagFromSession(message.tag, sid); } catch { return; /* dataStore が通知済み */ }
 				const updatedTags = await dataStore.getTagsForSession(sid);
 				const updatedNote = await dataStore.getNote(sid);
 				const updatedAgent = await dataStore.getAgentBySessionId(sid);

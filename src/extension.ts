@@ -57,9 +57,32 @@ export function activate(context: vscode.ExtensionContext) {
 		void logError('error', 'uncaughtException', err);
 	});
 
+	// v0.6.7: session-manager.json の読み書き失敗・縮小検知を Output とポップアップで知らせる
+	//   （読めないときは保存を中止する。詳細は ~/.claude/session-manager.guard.log にも残る）
+	const dataStoreChannel = vscode.window.createOutputChannel('CSM Data Store');
+	context.subscriptions.push(dataStoreChannel);
+	dataStore.setDataStoreReporter({
+		log: (line) => dataStoreChannel.appendLine(line),
+		notifyError: (message) => {
+			void vscode.window.showErrorMessage(message, '詳細を表示').then((choice) => {
+				if (choice) { dataStoreChannel.show(true); }
+			});
+		},
+	});
+
+	// 旧版の Stop フック（session-summary.js）が残っていれば知らせる（CSM からは上書きしない）
+	dataStore.findLegacySummaryHooks().then((files) => {
+		for (const file of files) {
+			dataStoreChannel.appendLine(
+				`[${new Date().toISOString()}] [warn] 旧版の session-summary.js が設置されています: ${file}\n` +
+				`    拡張と別のロック・非アトミック書き込みで notes を書くため、拡張機能フォルダの templates/csm-session-summary.js（v0.6.7）で置き換えてください。\n` +
+				'    置き換えるまでの間も、拡張側が旧版のロック（session-manager.json.summary.lock）を併せて取るので同時書き込みは起きません');
+		}
+	}).catch(() => { /* 調査失敗は無視 */ });
+
 	// session-manager.json マイグレーション: agents[] → agentSessions（一度だけ実行）
 	dataStore.migrateAgentsToAgentSessions().catch(() => {
-		// マイグレーション失敗は致命的ではないため、エラーを無視
+		// 失敗は dataStore が報告済み。読めないデータでは保存しない
 	});
 
 	// /csm-ask-agent のインストール状態はエージェントツリーのバナーで表示
@@ -115,7 +138,8 @@ export function activate(context: vscode.ExtensionContext) {
 	// desktopNotification 設定を session-manager.json に同期（hook スクリプトが読む）
 	const syncDesktopNotification = (): void => {
 		const enabled = vscode.workspace.getConfiguration('claudeManager.hooks').get<boolean>('desktopNotification.enabled', false);
-		dataStore.setHookSetting('desktopNotification', enabled).catch(() => { /* 失敗は無視 */ });
+		// 値が同じなら書き込まない。読めないときは保存しない（v0.6.7）
+		dataStore.setHookSetting('desktopNotification', enabled).catch(() => { /* dataStore が報告済み */ });
 	};
 	syncDesktopNotification();
 	context.subscriptions.push(
@@ -889,7 +913,7 @@ export function activate(context: vscode.ExtensionContext) {
 	);
 
 	// タスクログ自動クリーンアップ（起動時）
-	dataStore.cleanupTaskLogs();
+	dataStore.cleanupTaskLogs().catch(() => { /* dataStore が報告済み */ });
 
 	// 初回読み込み＆監視開始
 	updateHasAgentsContext();

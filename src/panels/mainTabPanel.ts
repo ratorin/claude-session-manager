@@ -287,11 +287,13 @@ export class MainTabPanel implements vscode.WebviewViewProvider {
 				const sid = String(message.payload?.sessionId ?? '');
 				if (sid) {
 					const currentBookmarks = await dataStore.getBookmarks();
-					if (currentBookmarks.includes(sid)) {
-						await dataStore.removeBookmark(sid);
-					} else {
-						await dataStore.addBookmark(sid);
-					}
+					try {
+						if (currentBookmarks.includes(sid)) {
+							await dataStore.removeBookmark(sid);
+						} else {
+							await dataStore.addBookmark(sid);
+						}
+					} catch { /* dataStore が通知済み（保存していない） */ }
 					await this._sendSessionsData();
 				}
 				break;

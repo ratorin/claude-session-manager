@@ -50,8 +50,8 @@ export function registerSessionCommands(
 	);
 
 	context.subscriptions.push(
-		vscode.commands.registerCommand('claudeManager.bookmarkSession', (item: SessionItem) => {
-			dataStore.addBookmark(item.session.id);
+		vscode.commands.registerCommand('claudeManager.bookmarkSession', async (item: SessionItem) => {
+			try { await dataStore.addBookmark(item.session.id); } catch { return; /* dataStore が通知済み（保存していない） */ }
 			sessionProvider.refresh();
 			bookmarkProvider.refresh();
 			vscode.window.showInformationMessage(`「${item.session.customName || item.session.firstMessage.substring(0, 30)}」をブックマークしました`);
@@ -59,8 +59,8 @@ export function registerSessionCommands(
 	);
 
 	context.subscriptions.push(
-		vscode.commands.registerCommand('claudeManager.unbookmarkSession', (item: SessionItem) => {
-			dataStore.removeBookmark(item.session.id);
+		vscode.commands.registerCommand('claudeManager.unbookmarkSession', async (item: SessionItem) => {
+			try { await dataStore.removeBookmark(item.session.id); } catch { return; /* dataStore が通知済み */ }
 			sessionProvider.refresh();
 			bookmarkProvider.refresh();
 			vscode.window.showInformationMessage('ブックマークを解除しました');
@@ -69,7 +69,8 @@ export function registerSessionCommands(
 
 	context.subscriptions.push(
 		vscode.commands.registerCommand('claudeManager.tagSession', async (item: SessionItem) => {
-			const existingTags = Object.keys(dataStore.getAllTags());
+			// v0.6.7: getAllTags は Promise。await が無く、既存タグが候補に出なかった
+			const existingTags = Object.keys(await dataStore.getAllTags());
 			let tagName: string | undefined;
 
 			if (existingTags.length > 0) {
@@ -88,7 +89,7 @@ export function registerSessionCommands(
 			}
 
 			if (tagName) {
-				dataStore.addTag(tagName, item.session.id);
+				try { await dataStore.addTag(tagName, item.session.id); } catch { return; /* dataStore が通知済み */ }
 				sessionProvider.refresh();
 				tagProvider.refresh();
 				vscode.window.showInformationMessage(`タグ「${tagName}」を追加しました`);
@@ -97,8 +98,8 @@ export function registerSessionCommands(
 	);
 
 	context.subscriptions.push(
-		vscode.commands.registerCommand('claudeManager.removeTag', (item: TagSessionItem) => {
-			dataStore.removeTagFromSession(item.tagName, item.session.id);
+		vscode.commands.registerCommand('claudeManager.removeTag', async (item: TagSessionItem) => {
+			try { await dataStore.removeTagFromSession(item.tagName, item.session.id); } catch { return; /* dataStore が通知済み */ }
 			tagProvider.refresh();
 			sessionProvider.refresh();
 		})
@@ -112,7 +113,7 @@ export function registerSessionCommands(
 				value: currentName,
 			});
 			if (newName) {
-				dataStore.setCustomName(item.session.id, newName);
+				try { await dataStore.setCustomName(item.session.id, newName); } catch { return; /* dataStore が通知済み */ }
 				try {
 					const titleEntry = JSON.stringify({
 						type: 'custom-title',

@@ -157,7 +157,7 @@ export class TaskTracker implements vscode.Disposable {
 				dataStore.updateTaskLog(log.id, {
 					notifiedStatus: log.status,
 					lastNotifiedAt: now,
-				});
+				}).catch(() => { /* dataStore が報告済み */ });
 			}
 		}
 	}

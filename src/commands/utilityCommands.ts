@@ -136,8 +136,11 @@ context.subscriptions.push(
 			return;
 		}
 
-		// 関連データのクリーンアップ
-		await dataStore.cleanupSessionData(item.session.id);
+		// 関連データのクリーンアップ（v0.6.7: 読めない等で中止しても、ファイル移動は済んでいるので画面は更新する。
+		//   残ったブックマーク・メモは実体の無いセッションを指すだけで害はない）
+		try {
+			await dataStore.cleanupSessionData(item.session.id);
+		} catch { /* dataStore が通知済み */ }
 		refreshAll();
 		vscode.window.showInformationMessage(`セッション「${displayName}」を削除しました`);
 	})

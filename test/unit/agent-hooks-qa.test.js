@@ -271,6 +271,50 @@ test('C2 session-agent-inject: 未紐づけ session_id は {} を返す', () => 
 	assert.equal(out.trim(), '{}');
 });
 
+test('C2b session-agent-inject: サブエージェントのコンパクション後（agent_id 付き・CC 2.1.323+）は注入しない', () => {
+	const home = setupTmpHome();
+	fs.writeFileSync(path.join(home, '.claude', 'session-manager.json'), JSON.stringify({
+		bookmarks: [], tags: {}, customNames: {}, notes: {},
+		agentSessions: { qa: { sessionId: 'ses-xyz' } },
+	}));
+	fs.writeFileSync(path.join(home, '.claude', 'agents', 'qa.md'), '---\nname: "qa"\n---\n本文');
+	const out = runHook('csm-session-agent-inject.js',
+		{ session_id: 'ses-xyz', agent_id: 'a1b2c3', agent_type: 'Explore', cwd: home, hook_event_name: 'SessionStart', source: 'compact' },
+		{ HOME: home });
+	assert.equal(out.trim(), '{}', '親エージェントの定義をサブエージェントに入れない');
+});
+
+test('C2c precompact / precompact-summary: サブエージェントのコンパクション（agent_id 付き）では何も書かない', () => {
+	const home = setupTmpHome();
+	fs.writeFileSync(path.join(home, '.claude', 'session-manager.json'), JSON.stringify({
+		bookmarks: [], tags: {}, customNames: {}, notes: {},
+		agentSessions: { qa: { sessionId: 'ses-xyz' } },
+	}));
+	fs.writeFileSync(path.join(home, '.claude', 'agents', 'qa.md'), '---\nname: "qa"\nhistoryEnabled: true\n---\n本文');
+	fs.mkdirSync(path.join(home, '.claude', 'agents', 'qa'), { recursive: true });
+	const historyPath = path.join(home, '.claude', 'agents', 'qa', 'HISTORY.md');
+	fs.writeFileSync(historyPath, '# HISTORY\n');
+	const transcript = path.join(home, 't.jsonl');
+	fs.writeFileSync(transcript, [
+		JSON.stringify({ type: 'user', message: { role: 'user', content: '最初の依頼' } }),
+		JSON.stringify({ type: 'user', message: { role: 'user', content: '調査して' } }),
+		JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: '調査しました' } }),
+	].join('\n') + '\n');
+	const input = { session_id: 'ses-xyz', agent_id: 'a1b2c3', agent_type: 'Explore', transcript_path: transcript, cwd: home, hook_event_name: 'PreCompact' };
+
+	runHook('csm-precompact.js', input, { HOME: home });
+	assert.equal(fs.readFileSync(historyPath, 'utf-8'), '# HISTORY\n', 'HISTORY.md に追記しない');
+	assert.equal(runHook('csm-precompact-summary.js', input, { HOME: home }).trim(), '{}');
+	const projects = path.join(home, '.claude', 'projects');
+	const written = fs.existsSync(projects) ? fs.readdirSync(projects, { recursive: true }).filter((n) => String(n).endsWith('csm-compact-summary.md')) : [];
+	assert.deepEqual(written, [], 'csm-compact-summary.md を書かない');
+
+	// 対照: agent_id が無い（親セッション自身のコンパクション）なら従来どおり記録する
+	const { agent_id: _a, agent_type: _t, ...parentInput } = input;
+	runHook('csm-precompact.js', parentInput, { HOME: home });
+	assert.match(fs.readFileSync(historyPath, 'utf-8'), /compact前自動記録/);
+});
+
 test('C3 check-ask-agent: claude -p 単体は deny / --agent 付きは pass', () => {
 	const denyOut = runHook('csm-check-ask-agent.js', { tool_name: 'Bash', tool_input: { command: 'claude -p "hi"' } });
 	const deny = JSON.parse(denyOut);

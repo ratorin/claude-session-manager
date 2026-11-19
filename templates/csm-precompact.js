@@ -31,6 +31,10 @@ function main() {
 	const sessionId = input.session_id;
 	const transcriptPath = input.transcript_path;
 	if (!sessionId) { process.exit(0); }
+	// CC 2.1.323+: サブエージェントのコンパクションでは agent_id が付く。
+	//   session_id は親セッションのままなので、ここで記録すると親エージェントの HISTORY.md に
+	//   「compact前自動記録」が誤って追記される → 親セッション自身のコンパクションだけを対象にする
+	if (input.agent_id) { process.exit(0); }
 
 	const home = os.homedir();
 

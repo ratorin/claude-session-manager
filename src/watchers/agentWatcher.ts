@@ -820,6 +820,11 @@ export class AgentWatcher implements vscode.Disposable {
 	public async scanProjectsForAutoLink(): Promise<void> {
 		const projectsDir = path.join(os.homedir(), '.claude', 'projects');
 
+		// v0.6.7: session-manager.json が読めないときは何もしない。
+		//   読めないと「全エージェント未紐づけ」に見え、古い会話で一斉に紐づけ直してしまう
+		//   （2026-11-12 の事故で 11 件の古い紐づけが書かれた経路）
+		if (!(await dataStore.isDataReadable())) { return; }
+
 		// 未紐づけエージェントのみ対象（高速化）
 		const agents = await dataStore.getAgents();
 		const unlinkedNames = new Set(

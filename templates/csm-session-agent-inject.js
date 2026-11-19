@@ -37,6 +37,13 @@ function main() {
 		process.stdout.write('{}');
 		return;
 	}
+	// CC 2.1.323+: サブエージェントのコンパクション後の SessionStart には agent_id が付く。
+	//   session_id は親セッションのままなので、ここで注入すると親エージェントの役割定義が
+	//   サブエージェント（Explore 等）に入ってしまう → 注入しない
+	if (input.agent_id) {
+		process.stdout.write('{}');
+		return;
+	}
 
 	// session-manager.json からエージェント名を特定
 	const smFile = path.join(os.homedir(), '.claude', 'session-manager.json');

@@ -48,6 +48,12 @@ function main() {
 		process.stdout.write('{}');
 		return;
 	}
+	// CC 2.1.323+: サブエージェントのコンパクションでは agent_id が付く。
+	//   親セッションはコンパクションしていないので、csm-compact-summary.md を上書きしない
+	if (input.agent_id) {
+		process.stdout.write('{}');
+		return;
+	}
 
 	// session-manager.json からエージェント名を取得（あれば）
 	let agentName = '';

@@ -5,9 +5,9 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import * as dataStore from '../models/dataStore';
 
 const MIGRATION_VERSION_KEY = 'csm.lastMigratedVersion';
-const SESSION_MANAGER_FILE = path.join(os.homedir(), '.claude', 'session-manager.json');
 
 // 前回マイグレーション実行時のバージョンを取得
 export function getLastMigratedVersion(ctx: vscode.ExtensionContext): string {
@@ -144,28 +144,18 @@ export async function runV04Migration(
 }
 
 // 空sessionIdまたは実ファイル不在のsessionIdをクリア（過去バグのクリーンアップ）
+// v0.6.7: 読み込み・書き込みは dataStore 経由（厳格読み込み・プロセス間ロック・アトミック書き込み・日次バックアップ）。
+//   会話ファイルの実在確認はロックの外で行い、ロック内では「確認した時点と同じ sessionId のままの紐づけ」だけを消す。
 async function cleanupEmptySessionIds(outputChannel: vscode.OutputChannel): Promise<number> {
+	let snapshot: Awaited<ReturnType<typeof dataStore.readDataStrict>>;
 	try {
-		await fs.promises.access(SESSION_MANAGER_FILE);
-	} catch {
+		snapshot = await dataStore.readDataStrict();
+	} catch (err) {
+		// 読めないときは何もしない（読めていないデータでは判断も保存もしない）
+		outputChannel.appendLine(`[Migration] session-manager.json を読めないためクリーンアップを見送り: ${err}`);
 		return 0;
 	}
-
-	let content: string;
-	try {
-		content = await fs.promises.readFile(SESSION_MANAGER_FILE, 'utf-8');
-	} catch {
-		return 0;
-	}
-
-	let data: { agentSessions?: Record<string, { sessionId?: string; sessionMode?: string; previousSessionIds?: string[] }> };
-	try {
-		data = JSON.parse(content);
-	} catch {
-		return 0;
-	}
-
-	if (!data.agentSessions) { return 0; }
+	if (!snapshot.agentSessions) { return 0; }
 
 	const projectsDir = path.join(os.homedir(), '.claude', 'projects');
 	let projectSubdirs: string[] = [];
@@ -173,14 +163,15 @@ async function cleanupEmptySessionIds(outputChannel: vscode.OutputChannel): Prom
 		const entries = await fs.promises.readdir(projectsDir, { withFileTypes: true });
 		projectSubdirs = entries.filter(e => e.isDirectory()).map(e => path.join(projectsDir, e.name));
 	} catch {
-		// projects ディレクトリが無ければ空sessionIdのみクリーンアップ
+		// projects ディレクトリが無ければ判定できないので何もしない
+		return 0;
 	}
 
-	let cleaned = 0;
-	for (const [name, binding] of Object.entries(data.agentSessions)) {
+	// 名前 → 実ファイルが見つからなかった sessionId
+	const missing = new Map<string, string>();
+	for (const [name, binding] of Object.entries(snapshot.agentSessions)) {
 		const sid = binding.sessionId;
 		if (!sid) { continue; } // 既に空ならスキップ（明示的にクリアする必要なし）
-		// ファイル実在チェック
 		let exists = false;
 		for (const pDir of projectSubdirs) {
 			try {
@@ -189,25 +180,33 @@ async function cleanupEmptySessionIds(outputChannel: vscode.OutputChannel): Prom
 				break;
 			} catch { /* next */ }
 		}
-		if (!exists) {
-			binding.sessionId = '';
-			cleaned++;
-			outputChannel.appendLine(`[Migration] ${name}: 不在sessionId ${sid.substring(0, 8)}... をクリア`);
-		}
+		if (!exists) { missing.set(name, sid); }
 	}
+	if (missing.size === 0) { return 0; }
 
-	// 初期化バックアップ付き書き込み
-	if (cleaned > 0) {
-		const backup = SESSION_MANAGER_FILE + `.bak.${Date.now()}`;
-		try {
-			await fs.promises.copyFile(SESSION_MANAGER_FILE, backup);
-			await fs.promises.writeFile(SESSION_MANAGER_FILE, JSON.stringify(data, null, '\t'), 'utf-8');
-		} catch (err) {
-			outputChannel.appendLine(`[Migration] クリーンアップ書き込み失敗: ${err}`);
-			return 0;
+	try {
+		const cleared = await dataStore.mutateData('cleanupEmptySessionIds', (data) => {
+			if (!data.agentSessions) { return [] as string[]; }
+			const names: string[] = [];
+			const bindings = { ...data.agentSessions };
+			for (const [name, sid] of missing) {
+				const current = bindings[name];
+				if (current && current.sessionId === sid) {
+					bindings[name] = { ...current, sessionId: '' };
+					names.push(name);
+				}
+			}
+			data.agentSessions = bindings;
+			return names;
+		});
+		for (const name of cleared) {
+			outputChannel.appendLine(`[Migration] ${name}: 不在sessionId ${missing.get(name)?.substring(0, 8)}... をクリア`);
 		}
+		return cleared.length;
+	} catch (err) {
+		outputChannel.appendLine(`[Migration] クリーンアップ書き込みを中止: ${err}`);
+		return 0;
 	}
-	return cleaned;
 }
 
 // -------------------------------------------------------------------

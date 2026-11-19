@@ -122,7 +122,7 @@ function rebindMessages(
 						// プレビューを再表示（sessionTitleを保持）
 						const html = await getPreviewHtml(agent, false, currentSessionTitle);
 						panel.webview.html = html;
-					});
+					}).catch(() => { /* v0.6.7: 保存失敗は dataStore が通知済み */ });
 				}
 				break;
 			case 'toggleTodo':
