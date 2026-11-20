@@ -1,11 +1,39 @@
+# vsix（Marketplace 公開物）に含めないもの
+# 実行時に拡張機能フォルダから読むのは out/ templates/ data/ media/ images/icon.png resources/ guide.html
+# と README / CHANGELOG / LICENSE / package.json だけ（v0.6.7 で確認）
+
+# 開発用
 .vscode/**
 .vscode-test/**
 src/**
+test/**
 .gitignore
 tsconfig.json
 node_modules/**
 temp/**
-docs/feedback/**
 .trash/**
+**/__pycache__/**
+**/*.map
+
+# 内部資料・運用情報（v0.6.7 で除外。0.6.4 以前の公開版には入っていた）
+docs/**
+local/**
+reports/**
+.claude/**
+HISTORY.md
+SPEC.md
+
+# ソースからの手動インストール用（vsix には不要）
+install.bat
+install.sh
+
+# 画像の元データ・作業ファイル（使うのは images/icon.png だけ）
+images/icon.svg
+images/lightning.svg
+images/marketplace-banner.html
+
+# 実行時に作られるキャッシュ・バックアップ・ビルド成果物
+data/i18n/**/cache.json
+*.vsix
 *.vsix.old
 **/*.bak.*
