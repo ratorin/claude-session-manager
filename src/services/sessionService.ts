@@ -8,6 +8,7 @@ import * as path from 'path';
 import { AgentConfig } from '../models/types';
 import { parseFrontmatter } from '../utils/frontmatterUtils';
 import { translateWorkDirPath } from '../utils/agentUtils';
+import { classifyUserEntry } from '../utils/userUtterance';
 
 /**
  * spawn 用の cwd を解決する。
@@ -361,8 +362,12 @@ export async function generateSimpleTestament(agent: AgentConfig, oldSession: { 
 		for (const line of recentLines) {
 			try {
 				const entry = JSON.parse(line);
-				if (entry.type === 'user' && entry.message?.role === 'user' && typeof entry.message.content === 'string') {
-					summaryParts.push(`[User] ${entry.message.content.substring(0, 200)}`);
+				if (entry.type === 'user' && entry.message?.role === 'user') {
+					// v0.6.8: 利用者の発言だけを [User] にする（中継 isSynthetic・isMeta・引数なしコマンド等は除く）
+					const c = classifyUserEntry(entry);
+					if (c.kind === 'utterance' && c.text) {
+						summaryParts.push(`[User] ${c.text.substring(0, 200)}`);
+					}
 				} else if (entry.type === 'assistant' && entry.message?.role === 'assistant') {
 					const text = typeof entry.message.content === 'string'
 						? entry.message.content

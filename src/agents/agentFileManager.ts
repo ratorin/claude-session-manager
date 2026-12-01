@@ -8,9 +8,10 @@ import * as os from 'os';
 import * as vscode from 'vscode';
 import { AgentConfig } from '../models/types';
 import { CsmModel } from '../models/modelCatalog';
-import { sanitizeForYaml, parseFrontmatterExtended, extractUnmanagedFrontmatterLines } from '../utils/frontmatterUtils';
+import { quoteYamlString, parseFrontmatterExtended, extractUnmanagedFrontmatterLines } from '../utils/frontmatterUtils';
 import { modelCliMap } from '../utils/cliBuilder';
 import { normalizeModel, normalizeStatus, moveToTrash } from '../utils/agentUtils';
+import { samePath } from './agentDefinitionShadow';
 
 // agents/*.md から読み取ったエージェント定義
 export interface AgentDefinition {
@@ -64,6 +65,11 @@ export interface AgentDefinition {
 	body: string;
 	/** スコープ（グローバル or プロジェクト） */
 	scope: 'global' | 'project';
+	/**
+	 * v0.6.8: 同じ名前の定義が他の場所にもあるときの、そのファイルパス（表示しているもの以外）。
+	 * 一覧は先勝ち（プロジェクト > 追加ディレクトリ > グローバル）で 1 件に絞るため、残りをここに残す。
+	 */
+	duplicatePaths?: string[];
 }
 
 // グローバル agents ディレクトリ
@@ -265,12 +271,21 @@ export async function getAllAgents(): Promise<AgentDefinition[]> {
 	}
 
 	// マージ: プロジェクト > 追加ディレクトリ > グローバル（同名は先勝ち）
+	// v0.6.8: 負けた側（同名の別定義）のパスは duplicatePaths に残す（実行時の食い違い警告に使う）
+	const ordered = [...projectAgents, ...additionalAgents, ...globalAgents];
+	const pathsByName = new Map<string, string[]>();
+	for (const a of ordered) {
+		const list = pathsByName.get(a.name) ?? [];
+		if (!list.some((p) => samePath(p, a.filePath))) { list.push(a.filePath); }
+		pathsByName.set(a.name, list);
+	}
 	const seenNames = new Set<string>();
 	const merged: AgentDefinition[] = [];
-	for (const a of [...projectAgents, ...additionalAgents, ...globalAgents]) {
+	for (const a of ordered) {
 		if (seenNames.has(a.name)) { continue; }
 		seenNames.add(a.name);
-		merged.push(a);
+		const others = (pathsByName.get(a.name) ?? []).filter((p) => !samePath(p, a.filePath));
+		merged.push(others.length > 0 ? { ...a, duplicatePaths: others } : a);
 	}
 
 	cachedAgents = merged;
@@ -306,6 +321,7 @@ export function toAgentConfig(def: AgentDefinition): AgentConfig {
 		model: def.model,
 		sessionMode: 'fixed', // CLI標準は固定セッション相当
 		ruleFile: def.filePath,
+		duplicateRuleFiles: def.duplicatePaths,
 		parentAgent: def.parentAgent,
 		allowedTools: def.tools,
 		workDir: def.workDir,
@@ -423,7 +439,9 @@ export async function writeAgentFile(def: Partial<AgentDefinition> & { name: str
 		? extractUnmanagedFrontmatterLines(existingRaw, MANAGED_FRONTMATTER_KEYS)
 		: [];
 	const frontmatter = buildFrontmatter(def, carriedOver);
-	const content = frontmatter + '\n' + body;
+	// v0.6.8: 改行は LF のみで書く。CC 2.1.332 以前は CRLF のファイルで、引用符なしのコロンや glob を含む
+	//   ヘッダー（name / paths 等）が無視される不具合があった（2.1.333 で修正）。古い CC でも確実に読めるようにする
+	const content = toLf(frontmatter + '\n' + body);
 
 	await fs.promises.writeFile(filePath, content, 'utf-8');
 	invalidateCache();
@@ -455,19 +473,22 @@ export async function deleteAgentFile(name: string): Promise<boolean> {
 	}
 }
 
-// H-4: YAMLインジェクション対策 — 文字列値をダブルクォートで安全にラップ
-function quoteYamlValue(value: string): string {
-	const sanitized = sanitizeForYaml(value);
-	// ダブルクォート内を 1 行に収まる形でエスケープ:
-	//   \ → \\ (最初に), " → \", 改行/復帰/タブ → \n/\r/\t
-	// （生の改行が入ると frontmatter が複数行に割れてパースが壊れるため必須）
-	const escaped = sanitized
-		.replace(/\\/g, '\\\\')
-		.replace(/"/g, '\\"')
-		.replace(/\n/g, '\\n')
-		.replace(/\r/g, '\\r')
-		.replace(/\t/g, '\\t');
-	return `"${escaped}"`;
+/** 改行を LF にそろえる（CRLF・単独 CR を LF に） */
+export function toLf(text: string): string {
+	return text.replace(/\r\n?/g, '\n');
+}
+
+/**
+ * v0.6.8: 列挙値など、普段は引用符なしで書くフィールド用。
+ * 英数字と - _ . [ ] だけなら素のまま（例: `acceptEdits` / `opus[1m]`）、それ以外（コロン・空白・記号など）は引用符で囲む。
+ */
+export function yamlScalar(value: string): string {
+	return /^[A-Za-z0-9][A-Za-z0-9_.\-[\]]*$/.test(value) ? value : quoteYamlValue(value);
+}
+
+// H-4: YAMLインジェクション対策 — 文字列値をダブルクォートで安全にラップ（v0.6.8: 実装は frontmatterUtils に共通化）
+export function quoteYamlValue(value: string): string {
+	return quoteYamlString(value);
 }
 
 // フロントマターを構築
@@ -492,24 +513,24 @@ function buildFrontmatter(
 	if (def.displayName) { lines.push(`displayName: ${quoteYamlValue(def.displayName)}`); }
 	if (def.description) { lines.push(`description: ${quoteYamlValue(def.description)}`); }
 	if (def.displayDescription) { lines.push(`displayDescription: ${quoteYamlValue(def.displayDescription)}`); }
-	if (def.model) { lines.push(`model: ${modelCliMap[def.model] || def.model}`); }
-	if (def.memory) { lines.push(`memory: ${def.memory}`); }
+	if (def.model) { lines.push(`model: ${yamlScalar(modelCliMap[def.model] || def.model)}`); }
+	if (def.memory) { lines.push(`memory: ${yamlScalar(def.memory)}`); }
 	if (def.tools && def.tools.length > 0) {
 		lines.push(`tools: ${JSON.stringify(def.tools)}`);
 	}
-	if (def.permissionMode) { lines.push(`permissionMode: ${def.permissionMode}`); }
+	if (def.permissionMode) { lines.push(`permissionMode: ${yamlScalar(def.permissionMode)}`); }
 	if (def.historyEnabled !== undefined) { lines.push(`historyEnabled: ${def.historyEnabled}`); }
 	if (def.historyScope) { lines.push(`historyScope: "${def.historyScope}"`); }
 	if (def.todoEnabled !== undefined) { lines.push(`todoEnabled: ${def.todoEnabled}`); }
-	if (def.isolation) { lines.push(`isolation: ${def.isolation}`); }
+	if (def.isolation) { lines.push(`isolation: ${yamlScalar(def.isolation)}`); }
 	if (def.background) { lines.push(`background: true`); }
 	if (def.maxTurns && def.maxTurns > 0) { lines.push(`maxTurns: ${Math.floor(def.maxTurns)}`); }
 	if (def.parentAgent) { lines.push(`parentAgent: ${quoteYamlValue(def.parentAgent)}`); }
-	if (def.status) { lines.push(`status: ${def.status}`); }
+	if (def.status) { lines.push(`status: ${yamlScalar(def.status)}`); }
 	if (def.workDir) { lines.push(`workDir: ${quoteYamlValue(def.workDir)}`); }
 	if (def.role) { lines.push(`role: ${quoteYamlValue(def.role)}`); }
 	if (def.displayRole) { lines.push(`displayRole: ${quoteYamlValue(def.displayRole)}`); }
-	if (def.effort) { lines.push(`effort: ${def.effort}`); }
+	if (def.effort) { lines.push(`effort: ${yamlScalar(def.effort)}`); }
 	if (def.thinkingEnabled !== undefined) {
 		lines.push(`thinkingEnabled: ${def.thinkingEnabled}`);
 	}

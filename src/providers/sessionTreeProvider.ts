@@ -5,6 +5,7 @@ import { loadAllSessions, invalidateSessionCache } from '../utils/sessionLoader'
 import { getModelChar, getModelIconAndColor } from '../models/modelCatalog';
 import { isContainedIn } from '../utils/pathUtils';
 import * as dataStore from '../models/dataStore';
+import { shouldHideEmptySession } from '../utils/userUtterance';
 
 // 日付グループヘッダー
 // v0.5.17 §4-6: 設定 `claudeManager.sessions.expandRecentDateGroupsOnly` (既定 true) が有効なら
@@ -99,6 +100,11 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<TreeNode>, v
 	// 外部の AgentMonitor からライブセッションIDを受け取りツリーを更新する（H-3）
 	setLiveSessionIds(ids: Set<string>): void {
 		this.liveSessionIds = ids;
+		// v0.6.8: 発言が無いので隠していたセッションが稼働中になったら（読み込みより後に届いた場合も）、隠すのをやめる
+		if ([...this.hiddenEmptyIds].some((id) => ids.has(id))) {
+			void this.reapplyEmptyFilter();
+			return;
+		}
 		this._onDidChangeTreeData.fire(undefined);
 	}
 
@@ -182,6 +188,11 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<TreeNode>, v
 		} else {
 			this.sessions = parentSessions;
 		}
+		// v0.6.8: 発言の無いセッション（/model などの画面を開いただけ）を隠す（CC 2.1.330 の /resume に合わせる）。
+		//   ブックマーク・タグ・名前・メモ・エージェント紐づけ・稼働中のどれかがあれば常に表示する。
+		this.sessionsBeforeHide = this.sessions;
+		this.lastCustomNames = customNames;
+		this.sessions = await this.hideEmptySessions(this.sessions, customNames);
 		this.filteredSessions = null;
 		this.buildGroups(this.sessions);
 		if (this.groupMode !== 'tag' && this.groupMode !== 'agent') {
@@ -189,6 +200,58 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<TreeNode>, v
 		}
 		// ロード完了を通知（bookmark/tagプロバイダーが最新データでリフレッシュできるように）
 		this._onDidRefresh.fire();
+	}
+
+	/** v0.6.8: 隠したセッションの件数（直近の読み込み時点） */
+	hiddenEmptyCount = 0;
+	// v0.6.8: 隠す前の一覧と、隠したセッション ID（稼働中になったら作り直すため）
+	private sessionsBeforeHide: ParsedSession[] = [];
+	private lastCustomNames: Record<string, string> = {};
+	private hiddenEmptyIds = new Set<string>();
+
+	private async reapplyEmptyFilter(): Promise<void> {
+		this.sessions = await this.hideEmptySessions(this.sessionsBeforeHide, this.lastCustomNames);
+		this.filteredSessions = null;
+		this.buildGroups(this.sessions);
+		this._onDidChangeTreeData.fire(undefined);
+	}
+
+	private async hideEmptySessions(sessions: ParsedSession[], customNames: Record<string, string>): Promise<ParsedSession[]> {
+		this.hiddenEmptyCount = 0;
+		this.hiddenEmptyIds = new Set();
+		const enabled = vscode.workspace.getConfiguration('claudeManager').get<boolean>('sessions.hideEmptySessions', true);
+		if (!enabled) { this.hiddenEmptyIds = new Set(); return sessions; }
+		// 発言が無いと確定したものが無ければ、保護対象を調べるまでもない
+		if (!sessions.some((s) => s.hasUserUtterance === false)) { return sessions; }
+		const [bookmarks, tags, notes, agents] = await Promise.all([
+			dataStore.getBookmarks(),
+			dataStore.getAllTags(),
+			dataStore.getAllNotes(),
+			dataStore.getAgents(),
+		]);
+		const bookmarkSet = new Set(bookmarks);
+		const taggedSet = new Set(Object.values(tags).flat());
+		const boundSet = new Set<string>();
+		for (const a of agents) {
+			if (a.sessionId) { boundSet.add(a.sessionId); }
+			for (const sid of a.previousSessionIds ?? []) { boundSet.add(sid); }
+		}
+		const visible: ParsedSession[] = [];
+		for (const s of sessions) {
+			const hide = shouldHideEmptySession({
+				hasUserUtterance: s.hasUserUtterance,
+				isBookmarked: bookmarkSet.has(s.id),
+				hasTag: taggedSet.has(s.id),
+				// CSM で付けた名前のほか、Claude Code の /rename 等で付いたタイトルも保護する
+				hasCustomName: !!customNames[s.id] || !!s.claudeTitle,
+				hasNote: !!notes[s.id],
+				isAgentBound: boundSet.has(s.id),
+				isLive: this.liveSessionIds.has(s.id),
+			});
+			if (hide) { this.hiddenEmptyIds.add(s.id); } else { visible.push(s); }
+		}
+		this.hiddenEmptyCount = this.hiddenEmptyIds.size;
+		return visible;
 	}
 
 	setFilter(keyword: string): void {

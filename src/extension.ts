@@ -590,6 +590,7 @@ export function activate(context: vscode.ExtensionContext) {
 			e.affectsConfiguration('claudeManager.sessions.descriptionFields') ||
 			e.affectsConfiguration('claudeManager.sessions.expandRecentDateGroupsOnly') ||
 			e.affectsConfiguration('claudeManager.sessions.showFileSize') ||
+			e.affectsConfiguration('claudeManager.sessions.hideEmptySessions') ||
 			e.affectsConfiguration('claudeManager.ui.showTabBar')
 		) {
 			sessionProvider.refresh();

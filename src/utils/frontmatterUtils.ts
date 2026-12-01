@@ -106,20 +106,36 @@ export function sanitizeForYaml(value: string): string {
 		.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
 }
 
-// AgentConfig + description から YAML フロントマター文字列を生成
+/**
+ * 文字列値を YAML のダブルクォート文字列にする（1 行に収まる形）。
+ * \ → \\（最初に）、" → \"、改行/復帰/タブ → \n/\r/\t。コロン・# ・glob（*）などはそのままで安全。
+ * （生の改行が入ると frontmatter が複数行に割れてパースが壊れるため必須）
+ */
+export function quoteYamlString(value: string): string {
+	const escaped = sanitizeForYaml(value)
+		.replace(/\\/g, '\\\\')
+		.replace(/"/g, '\\"')
+		.replace(/\n/g, '\\n')
+		.replace(/\r/g, '\\r')
+		.replace(/\t/g, '\\t');
+	return `"${escaped}"`;
+}
+
+// AgentConfig + description から YAML フロントマター文字列を生成（旧形式からの移行用）
+// v0.6.8: 文字列値は引用符で囲む（旧: role 等を素のまま書いており、コロンを含むと YAML が壊れた）
 export function generateFrontmatter(config: AgentConfig, description: string): string {
 	const lines: string[] = ['---'];
 
-	lines.push(`name: ${config.name}`);
+	lines.push(`name: ${quoteYamlString(config.name)}`);
 	lines.push(`model: ${config.model}`);
 	if (config.effort) { lines.push(`effort: ${config.effort}`); }
 	if (config.thinkingEnabled !== undefined) {
 		lines.push(`thinking: ${config.thinkingEnabled}`);
 	}
 	if (config.scope) { lines.push(`scope: ${config.scope}`); }
-	if (config.sessionId) { lines.push(`sessionId: ${config.sessionId}`); }
-	if (config.parentAgent) { lines.push(`parentAgent: ${config.parentAgent}`); }
-	if (config.role) { lines.push(`role: ${config.role}`); }
+	if (config.sessionId) { lines.push(`sessionId: ${quoteYamlString(config.sessionId)}`); }
+	if (config.parentAgent) { lines.push(`parentAgent: ${quoteYamlString(config.parentAgent)}`); }
+	if (config.role) { lines.push(`role: ${quoteYamlString(config.role)}`); }
 
 	// description はリテラルブロックスカラーで出力
 	if (description) {
@@ -265,27 +281,68 @@ export function parseFrontmatterExtended(content: string): ParsedFrontmatterExte
 				}
 				data[key] = blockLines.join('\n').replace(/\n+$/, '');
 				continue;
+			} else if (rawValue === '>' || rawValue === '>+' || rawValue === '>-') {
+				// v0.6.8: 折り畳みブロックスカラー（行をスペースでつなぎ、空行は改行）
+				const blockLines: string[] = [];
+				i++;
+				while (i < yamlLines.length) {
+					const blockLine = yamlLines[i].replace(/\r$/, '');
+					if (blockLine.startsWith('  ')) {
+						blockLines.push(blockLine.trim());
+					} else if (blockLine.trim() === '') {
+						blockLines.push('');
+					} else {
+						break;
+					}
+					i++;
+				}
+				data[key] = foldLines(blockLines);
+				continue;
 			} else if (rawValue === 'true') {
 				data[key] = true;
 			} else if (rawValue === 'false') {
 				data[key] = false;
 			} else if (/^\d+$/.test(rawValue)) {
 				data[key] = parseInt(rawValue, 10);
+			} else if (stripTrailingComment(rawValue) !== rawValue) {
+				// v0.6.8: `"値" # コメント` のように閉じた引用符の後ろにコメントがある値
+				const v = stripTrailingComment(rawValue);
+				data[key] = v.startsWith('"') ? decodeDoubleQuoted(v.slice(1, -1)) : v.slice(1, -1).replace(/''/g, "'");
+			} else if ((rawValue.startsWith('"') && !isClosedDoubleQuoted(rawValue))
+				|| (rawValue.startsWith("'") && !isClosedSingleQuoted(rawValue))) {
+				// v0.6.8: 複数行にわたる引用符つきの値（YAML では改行がスペースに折り畳まれる）。
+				//   旧: 1 行目しか読まず、先頭の引用符が値に残った → 保存時に `"\"…"` と二重に見える値になり、続きの行は消えていた
+				const quote = rawValue[0];
+				const parts: string[] = [rawValue.substring(1)];
+				let closed = false;
+				let j = i + 1;
+				while (j < yamlLines.length) {
+					const next = yamlLines[j].replace(/\r$/, '');
+					// 続きの行はインデント付き（または空行）だけ。インデントの無い行（次のキー等）に来たら閉じていない＝壊れた値
+					if (next.trim() !== '' && !/^[ \t]/.test(next)) { break; }
+					const trimmed = next.trim();
+					const closes = quote === '"' ? endsWithUnescapedDoubleQuote(trimmed) : trimmed.endsWith("'");
+					parts.push(closes ? trimmed.slice(0, -1) : trimmed);
+					j++;
+					if (closes) { closed = true; break; }
+				}
+				if (closed) {
+					const joined = foldLines(parts.map((p, idx) => (idx === 0 ? p.trimEnd() : p)));
+					data[key] = quote === '"' ? decodeDoubleQuoted(joined) : joined.replace(/''/g, "'");
+					i = j;
+					continue;
+				}
+				// 閉じていない（壊れた）値は従来どおり 1 行目をそのまま使う
+				data[key] = rawValue;
 			} else {
 				// クォート除去 + エスケープ解除
-				const quoteMatch = rawValue.match(/^(["'])(.*)\1$/);
-				if (quoteMatch && quoteMatch[1] === '"') {
+				if (isClosedDoubleQuoted(rawValue)) {
 					// ダブルクォート: \\ \" \n \r \t を単一パスで安全にデコード
 					// （左→右に backslash+次の1文字を原子的に消費するため \\n 等の取り違えが起きない）
-					data[key] = quoteMatch[2].replace(/\\(["\\nrt])/g, (_m, c) => {
-						if (c === 'n') { return '\n'; }
-						if (c === 'r') { return '\r'; }
-						if (c === 't') { return '\t'; }
-						return c; // " または \
-					});
-				} else if (quoteMatch) {
-					// シングルクォート: エスケープなし
-					data[key] = quoteMatch[2];
+					data[key] = decodeDoubleQuoted(rawValue.slice(1, -1));
+				} else if (isClosedSingleQuoted(rawValue)) {
+					// シングルクォート: '' が ' 1 文字（v0.6.8: 旧版は '' をそのまま残していた）
+					data[key] = rawValue.slice(1, -1).replace(/''/g, "'");
 				} else {
 					data[key] = rawValue;
 				}
@@ -295,6 +352,64 @@ export function parseFrontmatterExtended(content: string): ParsedFrontmatterExte
 	}
 
 	return { data, body };
+}
+
+/**
+ * 閉じた引用符の値の後ろに付いた ` # コメント` を取り除く（`"値" # コメント` → `"値"`）。
+ * 該当しなければそのまま返す。
+ */
+function stripTrailingComment(raw: string): string {
+	const m = raw.match(/^("(?:[^"\\]|\\.)*")\s+#.*$/) || raw.match(/^('(?:[^']|'')*')\s+#.*$/);
+	return m ? m[1] : raw;
+}
+
+/** ダブルクォート内のエスケープ（\\ \" \n \r \t）を戻す */
+function decodeDoubleQuoted(inner: string): string {
+	return inner.replace(/\\(["\\nrt])/g, (_m, c) => {
+		if (c === 'n') { return '\n'; }
+		if (c === 'r') { return '\r'; }
+		if (c === 't') { return '\t'; }
+		return c; // " または \
+	});
+}
+
+/** 末尾の " がエスケープされていないか（直前の \ が偶数個） */
+function endsWithUnescapedDoubleQuote(s: string): boolean {
+	if (!s.endsWith('"')) { return false; }
+	let backslashes = 0;
+	for (let k = s.length - 2; k >= 0 && s[k] === '\\'; k--) { backslashes++; }
+	return backslashes % 2 === 0;
+}
+
+/** 1 行で閉じているダブルクォート値か（`"abc\"` のように最後の " がエスケープされていたら閉じていない） */
+function isClosedDoubleQuoted(s: string): boolean {
+	return s.length >= 2 && s.startsWith('"') && endsWithUnescapedDoubleQuote(s.substring(1));
+}
+
+/** 1 行で閉じているシングルクォート値か（'' は ' のエスケープ） */
+function isClosedSingleQuoted(s: string): boolean {
+	if (s.length < 2 || !s.startsWith("'") || !s.endsWith("'")) { return false; }
+	// 中身の ' は '' の組でなければならない。末尾の ' が組の片割れなら閉じていない
+	const inner = s.slice(1, -1);
+	return !/(^|[^'])('{2})*'$/.test(inner);
+}
+
+/** YAML の折り畳み: 行をスペースでつなぎ、空行は改行にする */
+function foldLines(lines: readonly string[]): string {
+	let out = '';
+	let pendingNewlines = 0;
+	for (const line of lines) {
+		if (line === '') { pendingNewlines++; continue; }
+		if (out === '') {
+			out = line;
+		} else if (pendingNewlines > 0) {
+			out += '\n'.repeat(pendingNewlines) + line;
+		} else {
+			out += ' ' + line;
+		}
+		pendingNewlines = 0;
+	}
+	return out;
 }
 
 /**

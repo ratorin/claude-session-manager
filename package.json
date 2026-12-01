@@ -2,7 +2,7 @@
 	"name": "claude-session-manager",
 	"displayName": "Claude Session Manager — 会話履歴・エージェント運用",
 	"description": "Claude Code の会話履歴・メモリ・マルチエージェント運用を管理する VS Code 拡張機能。ブックマーク、タグ、検索、組織図、大容量セッションの高速ビューワー、利用制限モニターに対応。",
-	"version": "0.6.7",
+	"version": "0.6.8",
 	"publisher": "ratorin",
 	"engines": {
 		"vscode": "^1.85.0"
@@ -1221,6 +1221,11 @@
 						"type": "boolean",
 						"default": true,
 						"description": "日付グループを『今日 / 昨日』のみ初期展開し、それ以前は折り畳みで表示します。OFF にすると従来どおり全展開になります"
+					},
+					"claudeManager.sessions.hideEmptySessions": {
+						"type": "boolean",
+						"default": true,
+						"markdownDescription": "利用者の発言が 1 件も無いセッション（`/model` などの画面を開いただけで抜けたもの）を会話一覧に出しません（Claude Code 2.1.330 の `/resume` と同じ扱い）。\n\nブックマーク・タグ・名前・メモ・エージェントの紐づけのどれかがあるセッションと、稼働中のセッションは常に表示します。OFF にすると従来どおり全件表示します。"
 					},
 					"claudeManager.sessions.showFileSize": {
 						"type": "string",

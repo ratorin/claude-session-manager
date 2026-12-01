@@ -6,6 +6,8 @@ import { getDescendants } from '../agents/parentChildSync';
 import { shouldShowInOrgChart } from '../utils/agentUtils';
 import { showSnippetPicker } from './snippetPickerPanel';
 import { MODEL_CATALOG, CSM_MODELS, type CsmModel } from '../models/modelCatalog';
+import { getDefinitionWarning } from '../agents/agentDefinitionWarnings';
+import { resolveSessionCwd } from '../commands/openInClaudeHelper';
 
 // フォームパネルの参照
 let formPanel: vscode.WebviewPanel | undefined;
@@ -238,6 +240,19 @@ async function getFormHtml(existing: AgentConfig | undefined, sessionId: string)
 		.map((a) => `<option value="${escapeHtml(a.name)}" ${existing?.parentAgent === a.name ? 'selected' : ''}>${escapeHtml(a.name)} — ${escapeHtml(a.role)}</option>`)
 		.join('');
 
+	// v0.6.8: 同じ名前の定義が他の場所にもあるときは、実行時にどれが使われるかを上部に出す
+	//   （プロジェクト側 .claude/agents がユーザー側より優先されるため、ここで編集しても効かないことがある）
+	const currentDef = existing ? (agents.find((a) => a.name === existing.name) ?? existing) : undefined;
+	const definitionWarning = currentDef
+		? await getDefinitionWarning(currentDef, resolveSessionCwd).catch(() => null)
+		: null;
+	const definitionWarningHtml = definitionWarning
+		? `<div class="definition-warning${definitionWarning.notUsedAtRuntime ? ' strong' : ''}">` +
+			`<strong>${escapeHtml(definitionWarning.badge)}</strong><br>` +
+			escapeHtml(definitionWarning.message).replace(/`([^`]+)`/g, '<code>$1</code>') +
+			'</div>'
+		: '';
+
 	const v = existing || {} as Partial<AgentConfig>;
 
 	return `<!DOCTYPE html>
@@ -298,6 +313,20 @@ async function getFormHtml(existing: AgentConfig | undefined, sessionId: string)
 		color: var(--text-dim);
 		margin-bottom: 6px;
 		line-height: 1.4;
+	}
+	/* v0.6.8: 同名定義の警告 */
+	.definition-warning {
+		border-left: 3px solid #fbbf24;
+		background: rgba(251, 191, 36, 0.08);
+		padding: 8px 12px;
+		margin: 0 0 16px;
+		font-size: 12px;
+		line-height: 1.5;
+		word-break: break-all;
+	}
+	.definition-warning.strong {
+		border-left-color: #f44336;
+		background: rgba(244, 67, 54, 0.10);
 	}
 	input[type="text"], select {
 		width: 100%;
@@ -574,6 +603,7 @@ async function getFormHtml(existing: AgentConfig | undefined, sessionId: string)
 </head>
 <body>
 <h1>🤖 ${existing ? 'エージェント設定を編集' : 'エージェント登録'}</h1>
+${definitionWarningHtml}
 
 <div class="form-group">
 	<label class="form-label">部署名<span class="required">*</span></label>

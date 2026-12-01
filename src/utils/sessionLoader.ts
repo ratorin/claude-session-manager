@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { ParsedSession, SessionMessage, SimpleMessage, ContentBlock } from '../models/types';
 import { translateWorkDirPath } from './agentUtils';
+import { classifyUserEntry, detectUtterance, isSyntheticEntry } from './userUtterance';
 
 // Claude Codeのデータディレクトリを取得
 export function getClaudeDir(): string {
@@ -131,13 +132,9 @@ async function extractSessionTitle(filePath: string): Promise<string> {
 				if (parsed.type === 'custom-title' && parsed.customTitle) { return String(parsed.customTitle); }
 				if (parsed.type === 'ai-title' && parsed.aiTitle) { return String(parsed.aiTitle); }
 				if (!firstUserMessage && parsed.type === 'user' && parsed.message?.role === 'user') {
-					const content = parsed.message.content;
-					if (typeof content === 'string') {
-						firstUserMessage = content.substring(0, 40);
-					} else if (Array.isArray(content)) {
-						const textBlock = content.find((b: { type?: string; text?: string }) => b.type === 'text');
-						if (textBlock?.text) { firstUserMessage = String(textBlock.text).substring(0, 40); }
-					}
+					// v0.6.8: 発言として数えるもの（isMeta・引数なしコマンド・中継 isSynthetic 等を除く）だけを使う
+					const c = classifyUserEntry(parsed as Record<string, unknown>);
+					if (c.kind === 'utterance' && c.text) { firstUserMessage = c.text.substring(0, 40); }
 				}
 				// -p モード（csm-ask-agent 経由）の初回プロンプトを queue-operation から拾う
 				if (!firstQueueContent && parsed.type === 'queue-operation' && parsed.operation === 'enqueue' && typeof parsed.content === 'string') {
@@ -504,8 +501,9 @@ export async function parseSessionFile(filePath: string, includeThinking: boolea
 
 				if (parsed.type === 'user' && parsed.message) {
 					const text = extractText(parsed.message.content);
-					if (!firstUserMessage && text) {
-						firstUserMessage = text.substring(0, 100);
+					if (!firstUserMessage) {
+						const c = classifyUserEntry(parsed);
+						if (c.kind === 'utterance' && c.text) { firstUserMessage = c.text.substring(0, 100); }
 					}
 					if (parsed.sessionId) {
 						sessionId = parsed.sessionId;
@@ -517,6 +515,7 @@ export async function parseSessionFile(filePath: string, includeThinking: boolea
 						role: 'user',
 						content: text,
 						timestamp: new Date(parsed.timestamp),
+						relayed: isSyntheticEntry(parsed) || undefined,
 					});
 				} else if (parsed.type === 'assistant' && parsed.message) {
 					// thinkingブロックを別メッセージとして分離
@@ -642,6 +641,9 @@ function extractFromHeadLines(lines: string[], state: {
 }): void {
 	// フォールバック用: queue-operation等のタイムスタンプ
 	let fallbackTimestamp: Date | undefined;
+	// v0.6.8: 最初の発言のフォールバック（last-prompt / queue-operation）。
+	//   旧: 先頭にあると user 行より先に採用されていた。発言（isMeta・引数なしコマンド・中継などを除く）を優先する
+	let fallbackFirstMessage: string | undefined;
 
 	for (const line of lines) {
 		if (!line.trim()) { continue; }
@@ -672,12 +674,12 @@ function extractFromHeadLines(lines: string[], state: {
 			state.claudeTitle = String(parsed.aiTitle);
 		}
 		// last-prompt（-pセッション用）: firstUserMessageのフォールバック
-		if (parsed.type === 'last-prompt' && parsed.lastPrompt && !state.firstUserMessage) {
-			state.firstUserMessage = String(parsed.lastPrompt).substring(0, 100);
+		if (parsed.type === 'last-prompt' && parsed.lastPrompt && !fallbackFirstMessage) {
+			fallbackFirstMessage = String(parsed.lastPrompt).substring(0, 100);
 		}
 		// queue-operationのcontent（-pセッションやresume時のプロンプト）をfirstUserMessageのフォールバックに
-		if (parsed.type === 'queue-operation' && parsed.content && !state.firstUserMessage) {
-			state.firstUserMessage = String(parsed.content).substring(0, 100);
+		if (parsed.type === 'queue-operation' && parsed.content && !fallbackFirstMessage) {
+			fallbackFirstMessage = String(parsed.content).substring(0, 100);
 		}
 		// queue-operation等のタイムスタンプをフォールバックとして保持
 		if (!fallbackTimestamp && parsed.timestamp &&
@@ -693,15 +695,14 @@ function extractFromHeadLines(lines: string[], state: {
 		}
 		// ユーザーメッセージから基本情報を抽出
 		if (parsed.type === 'user' && parsed.message) {
-			const msg = parsed.message as Record<string, unknown>;
 			if (parsed.gitBranch && !state.gitBranch) {
 				state.gitBranch = String(parsed.gitBranch);
 			}
-			// 最初のユーザーメッセージを取得
+			// 最初のユーザー発言を取得（v0.6.8: isMeta・引数なしコマンド・中継 isSynthetic 等は除く）
 			if (!state.firstUserMessage) {
-				const text = extractText(msg.content as string | ContentBlock[]);
-				if (text) {
-					state.firstUserMessage = text.substring(0, 100);
+				const c = classifyUserEntry(parsed);
+				if (c.kind === 'utterance' && c.text) {
+					state.firstUserMessage = c.text.substring(0, 100);
 				}
 			}
 			// 最初のタイムスタンプ
@@ -725,6 +726,9 @@ function extractFromHeadLines(lines: string[], state: {
 	// user/assistantメッセージがなくてもqueue-operation等のタイムスタンプで補完
 	if (!state.firstTimestamp && fallbackTimestamp) {
 		state.firstTimestamp = fallbackTimestamp;
+	}
+	if (!state.firstUserMessage && fallbackFirstMessage) {
+		state.firstUserMessage = fallbackFirstMessage;
 	}
 }
 
@@ -791,7 +795,7 @@ function extractFromTailLines(lines: string[], state: {
 	}
 }
 
-// 軽量パース：先頭32KB + 末尾8KBのみ読み取り（非同期・fdリーク対策済み）
+// 軽量パース：先頭32KB + 末尾32KBのみ読み取り（非同期・fdリーク対策済み）
 // HEAD_BYTESを大きめに取る理由: ECC hookやdeferred_tools_delta、attachment行が先頭に
 // 大量に挿入されるため、16KBでは最初のuserメッセージまで到達しないケースがある
 async function parseSessionQuick(filePath: string): Promise<ParsedSession | null> {
@@ -827,6 +831,13 @@ async function parseSessionQuick(filePath: string): Promise<ParsedSession | null
 		} finally {
 			await handle.close();
 		}
+
+		// v0.6.8: 利用者の発言があるか。全体を読めた（先頭＋末尾で隙間なく覆えた）ときだけ「無い」と確定させる。
+		//   先頭と末尾の境目で行が切れても取りこぼさないよう、全体を読めたときは連結した文字列で判定する
+		const completelyRead = fileSize <= HEAD_BYTES + TAIL_BYTES;
+		const hasUserUtterance = completelyRead
+			? detectUtterance((headStr + tailStr).split('\n'), true)
+			: detectUtterance([...headStr.split('\n'), ...tailStr.split('\n')], false);
 
 		// 先頭行群をパース
 		const headLines = headStr.split('\n');
@@ -901,6 +912,7 @@ async function parseSessionQuick(filePath: string): Promise<ParsedSession | null
 			messages: [], // 軽量版では空
 			isSidechain,
 			agentId,
+			hasUserUtterance,
 		};
 	} catch {
 		return null;
@@ -1288,13 +1300,13 @@ export async function loadSingleMessageByUuid(
 	return null;
 }
 
-function extractSingleMessage(parsed: Record<string, unknown>): { role: 'user' | 'assistant' | 'system'; content: string; timestamp: Date; model?: string } | null {
+function extractSingleMessage(parsed: Record<string, unknown>): { role: 'user' | 'assistant' | 'system'; content: string; timestamp: Date; model?: string; relayed?: boolean } | null {
 	const type = parsed.type;
 	const msg = parsed.message as { content: unknown; model?: string } | undefined;
 	if (!msg) { return null; }
 	const text = extractText(msg.content as string | ContentBlock[]);
 	if (type === 'user') {
-		return { role: 'user', content: text, timestamp: new Date(parsed.timestamp as string) };
+		return { role: 'user', content: text, timestamp: new Date(parsed.timestamp as string), relayed: isSyntheticEntry(parsed) || undefined };
 	}
 	if (type === 'assistant') {
 		return { role: 'assistant', content: text, timestamp: new Date(parsed.timestamp as string), model: msg.model };
@@ -1338,7 +1350,10 @@ function parseLinesToMessages(lines: string[], includeThinking: boolean): Parsed
 			if (!cwd && parsed.cwd) { cwd = parsed.cwd; }
 			if (parsed.type === 'user' && parsed.message) {
 				const text = extractText(parsed.message.content);
-				if (!firstUserMessage && text) { firstUserMessage = text.substring(0, 100); }
+				if (!firstUserMessage) {
+					const c = classifyUserEntry(parsed);
+					if (c.kind === 'utterance' && c.text) { firstUserMessage = c.text.substring(0, 100); }
+				}
 				if (parsed.sessionId) { sessionId = parsed.sessionId; }
 				if (parsed.gitBranch) { gitBranch = parsed.gitBranch; }
 				messages.push({
@@ -1347,6 +1362,7 @@ function parseLinesToMessages(lines: string[], includeThinking: boolean): Parsed
 					timestamp: new Date(parsed.timestamp),
 					uuid: typeof parsed.uuid === 'string' ? parsed.uuid : undefined,
 					fullBytes: Buffer.byteLength(text, 'utf-8'),
+					relayed: isSyntheticEntry(parsed) || undefined,
 				});
 			} else if (parsed.type === 'assistant' && parsed.message) {
 				if (includeThinking && Array.isArray(parsed.message.content)) {

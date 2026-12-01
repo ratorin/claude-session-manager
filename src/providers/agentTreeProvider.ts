@@ -12,6 +12,9 @@ import { isBookmarked, addBookmark, removeBookmark } from '../services/bookmarkS
 import { mergeTitleMaps, computeMissingSessionIds, applyEnrichmentResult } from '../utils/agentTreeEnrichment';
 import { AgentToolRun } from '../services/agentToolRunService';
 import { formatLivePrefix, formatLiveElapsed, describeLiveStatus } from '../utils/liveStatusLabel';
+import { getDefinitionWarnings } from '../agents/agentDefinitionWarnings';
+import type { DefinitionWarning } from '../agents/agentDefinitionShadow';
+import { resolveSessionCwd } from '../commands/openInClaudeHelper';
 
 type AgentTreeNode = AgentItem | TaskLogItem | EphemeralRunItem | MigrationBannerItem | GlobalAgentsSectionItem | CsmAskAgentInstallBannerItem | AskAgentMigrationBannerItem | SessionInjectInstallBannerItem | GroupNodeItem;
 
@@ -158,6 +161,43 @@ export class AgentTreeProvider implements vscode.TreeDataProvider<AgentTreeNode>
 		//   projects/ にまだフラッシュされていないだけの可能性が高いのでリンク切れ扱いしない。
 		if (this.isLiveFn(sessionId)) { return false; }
 		return true;
+	}
+
+	// v0.6.8: 同名のエージェント定義が複数の場所にあるときの警告（名前 → 警告）。
+	//   実行時 cwd の取得に JSONL を読むので非同期で求め、変化があれば refresh する（titleEnrichment と同じ 2 段構え）
+	private definitionWarnings = new Map<string, DefinitionWarning>();
+	private definitionWarningsKey = '';
+	private definitionWarningsInProgress = false;
+
+	private definitionWarningsPending: readonly AgentConfig[] | undefined;
+
+	private scheduleDefinitionWarnings(agents: readonly AgentConfig[]): void {
+		// 計算中に呼ばれたら最新の一覧を覚えておき、終わってからもう一度計算する（取りこぼし防止）
+		if (this.definitionWarningsInProgress) { this.definitionWarningsPending = agents; return; }
+		this.definitionWarningsInProgress = true;
+		void getDefinitionWarnings(agents, resolveSessionCwd)
+			.then((warnings) => {
+				const key = [...warnings.entries()].map(([n, w]) => `${n}:${w.message}`).sort().join('\n');
+				if (key !== this.definitionWarningsKey) {
+					this.definitionWarnings = warnings;
+					this.definitionWarningsKey = key;
+					this.refresh();
+				}
+			})
+			.catch(() => { /* 警告は補助情報なので失敗しても一覧は出す */ })
+			.finally(() => {
+				this.definitionWarningsInProgress = false;
+				const pending = this.definitionWarningsPending;
+				this.definitionWarningsPending = undefined;
+				if (pending) { this.scheduleDefinitionWarnings(pending); }
+			});
+	}
+
+	/** AgentItem に同名定義の警告を付ける */
+	private decorate(item: AgentItem): AgentItem {
+		const warning = this.definitionWarnings.get(item.agent.name);
+		if (warning) { item.applyDefinitionWarning(warning); }
+		return item;
 	}
 
 	refresh(): void {
@@ -362,7 +402,7 @@ export class AgentTreeProvider implements vscode.TreeDataProvider<AgentTreeNode>
 				const hasTasks = this.getVisibleTasksFn ? this.getVisibleTasksFn(a.name).length > 0 : false;
 				const eph = this.ephemeralInfo(a.name);
 				const hasChildrenFlag = childMap.has(a.name) || hasTasks || eph.count > 0;
-				const item = new AgentItem(a, isLive(a), sessionTitle, false, hasChildrenFlag, '', ws?.modelMismatch ?? false, ws?.actualModel, false, mtimeMs, this.isBrokenLink(a.sessionId), eph.count, eph.lastMs, a.sessionId ? this.getSessionBytesFn?.(a.sessionId) : undefined, { status: ws?.sessionStatus, updatedAt: ws?.sessionStatusUpdatedAt });
+				const item = this.decorate(new AgentItem(a, isLive(a), sessionTitle, false, hasChildrenFlag, '', ws?.modelMismatch ?? false, ws?.actualModel, false, mtimeMs, this.isBrokenLink(a.sessionId), eph.count, eph.lastMs, a.sessionId ? this.getSessionBytesFn?.(a.sessionId) : undefined, { status: ws?.sessionStatus, updatedAt: ws?.sessionStatusUpdatedAt }));
 				this.lastAgentItemsByName.set(a.name, item);
 				result.push(item);
 			}
@@ -372,6 +412,7 @@ export class AgentTreeProvider implements vscode.TreeDataProvider<AgentTreeNode>
 		if (element instanceof GlobalAgentsSectionItem) {
 			// グローバルエージェント を返す
 			const allAgents = await dataStore.getAgents();
+			this.scheduleDefinitionWarnings(allAgents);
 			const globalAgents = allAgents.filter((a) => !shouldShowInOrgChart(a));
 
 			// v0.5.30: 高速パス — in-memory titleMap + 過去解決済みの enrichment のみでマージ。
@@ -408,12 +449,13 @@ export class AgentTreeProvider implements vscode.TreeDataProvider<AgentTreeNode>
 				const ws = this.watcherStates.get(agent.name);
 				const mtimeMs = agent.sessionId ? this.getSessionMtimeFn?.(agent.sessionId) : undefined;
 				const eph = this.ephemeralInfo(agent.name);
-				result.push(new AgentItem(agent, isLive, sessionTitle, true, eph.count > 0, '', ws?.modelMismatch ?? false, ws?.actualModel, false, mtimeMs, this.isBrokenLink(agent.sessionId), eph.count, eph.lastMs, agent.sessionId ? this.getSessionBytesFn?.(agent.sessionId) : undefined, { status: ws?.sessionStatus, updatedAt: ws?.sessionStatusUpdatedAt }));
+				result.push(this.decorate(new AgentItem(agent, isLive, sessionTitle, true, eph.count > 0, '', ws?.modelMismatch ?? false, ws?.actualModel, false, mtimeMs, this.isBrokenLink(agent.sessionId), eph.count, eph.lastMs, agent.sessionId ? this.getSessionBytesFn?.(agent.sessionId) : undefined, { status: ws?.sessionStatus, updatedAt: ws?.sessionStatusUpdatedAt })));
 			}
 			return result;
 		}
 
 		const allAgents = await dataStore.getAgents();
+		this.scheduleDefinitionWarnings(allAgents);
 
 		// 現在のワークスペースパス（小文字・スラッシュ統一）
 		const currentWorkspace = (vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '')
@@ -582,7 +624,7 @@ export class AgentTreeProvider implements vscode.TreeDataProvider<AgentTreeNode>
 				const ws = this.watcherStates.get(agent.name);
 				const mtimeMs = agent.sessionId ? this.getSessionMtimeFn?.(agent.sessionId) : undefined;
 				const eph = this.ephemeralInfo(agent.name);
-				const item = new AgentItem(agent, isLive, sessionTitle, false, hasChildrenFlag, ruleStrMap.get(agent.name) || '', ws?.modelMismatch ?? false, ws?.actualModel, isOtherProject(agent), mtimeMs, this.isBrokenLink(agent.sessionId), eph.count, eph.lastMs, agent.sessionId ? this.getSessionBytesFn?.(agent.sessionId) : undefined, { status: ws?.sessionStatus, updatedAt: ws?.sessionStatusUpdatedAt });
+				const item = this.decorate(new AgentItem(agent, isLive, sessionTitle, false, hasChildrenFlag, ruleStrMap.get(agent.name) || '', ws?.modelMismatch ?? false, ws?.actualModel, isOtherProject(agent), mtimeMs, this.isBrokenLink(agent.sessionId), eph.count, eph.lastMs, agent.sessionId ? this.getSessionBytesFn?.(agent.sessionId) : undefined, { status: ws?.sessionStatus, updatedAt: ws?.sessionStatusUpdatedAt }));
 				this.lastAgentItemsByName.set(agent.name, item); // v0.5.17 §4-1: reveal 用
 				result.push(item);
 			}
@@ -621,7 +663,7 @@ export class AgentTreeProvider implements vscode.TreeDataProvider<AgentTreeNode>
 			const ws = this.watcherStates.get(agent.name);
 			const mtimeMs = agent.sessionId ? this.getSessionMtimeFn?.(agent.sessionId) : undefined;
 			const eph = this.ephemeralInfo(agent.name);
-			const item = new AgentItem(agent, isLive, sessionTitle, true, hasChildren, ruleStrMap.get(agent.name) || '', ws?.modelMismatch ?? false, ws?.actualModel, isOtherProject(agent), mtimeMs, this.isBrokenLink(agent.sessionId), eph.count, eph.lastMs, agent.sessionId ? this.getSessionBytesFn?.(agent.sessionId) : undefined, { status: ws?.sessionStatus, updatedAt: ws?.sessionStatusUpdatedAt });
+			const item = this.decorate(new AgentItem(agent, isLive, sessionTitle, true, hasChildren, ruleStrMap.get(agent.name) || '', ws?.modelMismatch ?? false, ws?.actualModel, isOtherProject(agent), mtimeMs, this.isBrokenLink(agent.sessionId), eph.count, eph.lastMs, agent.sessionId ? this.getSessionBytesFn?.(agent.sessionId) : undefined, { status: ws?.sessionStatus, updatedAt: ws?.sessionStatusUpdatedAt }));
 			this.lastAgentItemsByName.set(agent.name, item); // v0.5.17 §4-1: reveal 用
 			result.push(item);
 		}
@@ -714,6 +756,21 @@ export function formatBytes(bytes: number): string {
 // エージェント管理サイドバーのTreeItem
 export class AgentItem extends vscode.TreeItem {
 	public readonly agent: AgentConfig;
+
+	/**
+	 * v0.6.8: 同名のエージェント定義が複数の場所にあるときの警告を付ける。
+	 * 実行時に使われない定義を表示しているとき（編集しても効かない）は行末の印も目立たせる。
+	 */
+	applyDefinitionWarning(warning: DefinitionWarning): void {
+		const badge = warning.notUsedAtRuntime ? warning.badge : '⚠';
+		this.description = `${this.description || ''} · ${badge}`.replace(/^ · /, '');
+		const row = `\n\n---\n\n**${warning.badge}**\n\n${warning.message}`;
+		if (this.tooltip instanceof vscode.MarkdownString) {
+			this.tooltip.appendMarkdown(row);
+		} else {
+			this.tooltip = new vscode.MarkdownString(`${this.tooltip ?? ''}${row}`);
+		}
+	}
 
 	constructor(
 		agent: AgentConfig,

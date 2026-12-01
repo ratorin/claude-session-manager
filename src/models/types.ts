@@ -68,6 +68,9 @@ export interface ParsedSession {
 	messages: SimpleMessage[];
 	// サブエージェント関連
 	isSidechain?: boolean;       // subagents/ 配下の子エージェントか
+	// v0.6.8: 利用者の発言が 1 件でもあるか（/model を開いただけ等は false）。
+	//   大きいファイルで先頭・末尾にしか読んでおらず見つからない場合は undefined（不明＝隠さない）
+	hasUserUtterance?: boolean;
 	agentId?: string;            // agent固有ID（agent-a{HASH}）
 	agentType?: string;          // Explore, general-purpose, Plan, claude-code-guide
 	agentDescription?: string;   // meta.jsonのdescription
@@ -83,6 +86,8 @@ export interface SimpleMessage {
 	uuid?: string;
 	// v0.5.20: content の元バイト長（切り詰め判定用）
 	fullBytes?: number;
+	// v0.6.8: SDK / claude -p の途中で中継されたテキスト（isSynthetic: true）。利用者本人の発言ではない
+	relayed?: boolean;
 }
 
 // メモリファイルの型
@@ -109,6 +114,7 @@ export interface AgentConfig {
 	model: 'fable' | 'fable-1m' | 'opus' | 'opus-1m' | 'sonnet' | 'sonnet-1m' | 'haiku'; // -1m = 1M 長文コンテキスト対応（opus-1m: Opus 4.8 + 1M）
 	sessionMode?: 'fixed' | 'disposable'; // セッション運用（固定 / 使い捨て）
 	ruleFile?: string;           // ルールファイルパス
+	duplicateRuleFiles?: string[]; // v0.6.8: 同名の別定義のファイルパス（実行時の食い違い警告用・保存はしない）
 	parentAgent?: string;        // 親エージェント名（班の場合）
 	allowedTools?: string[];     // 許可ツール一覧
 	workDir?: string;            // 作業ディレクトリ

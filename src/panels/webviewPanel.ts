@@ -341,8 +341,10 @@ export async function showSessionPreview(session: ParsedSession, context: vscode
  */
 function renderMessage(msg: SimpleMessage, _idx: number, maxBytes: number): string {
 	const isThinking = msg.role === 'system' && msg.content.startsWith('[思考]');
-	const roleClass = isThinking ? 'thinking' : (msg.role === 'user' ? 'user' : 'assistant');
-	const roleLabel = isThinking ? '💭 思考' : (msg.role === 'user' ? 'あなた' : 'Claude');
+	// v0.6.8: SDK / claude -p の途中で中継されたテキスト（isSynthetic）は利用者の発言と区別する
+	const isRelayed = !isThinking && msg.role === 'user' && msg.relayed === true;
+	const roleClass = isThinking ? 'thinking' : (msg.role === 'user' ? (isRelayed ? 'user relayed' : 'user') : 'assistant');
+	const roleLabel = isThinking ? '💭 思考' : (msg.role === 'user' ? (isRelayed ? '🔁 中継' : 'あなた') : 'Claude');
 	const time = msg.timestamp.toLocaleString('ja-JP');
 	const raw = isThinking ? msg.content.substring(4) : msg.content;
 	// 切り詰め判定は fullBytes（元バイト長）を優先、無ければ raw の文字数長を近似
@@ -621,6 +623,11 @@ function getSessionHtml(session: ParsedSession, note: string, tags: string[], ag
 	.message.user {
 		background: var(--vscode-textBlockQuote-background);
 		margin-left: 40px;
+	}
+	/* v0.6.8: 中継テキスト（isSynthetic）は利用者の発言と見分けられるよう控えめに */
+	.message.user.relayed {
+		opacity: 0.75;
+		border-left: 3px dashed var(--vscode-descriptionForeground);
 	}
 	.message.assistant {
 		background: var(--vscode-editor-inactiveSelectionBackground);

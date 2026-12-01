@@ -111,6 +111,8 @@ function main() {
 		try {
 			const entry = JSON.parse(line);
 			const msg = entry.message || {};
+			// CC 2.1.332+: 中継テキスト（isSynthetic）とスキル展開等（isMeta）は利用者の発言ではない
+			if (entry.isSynthetic || msg.isSynthetic || entry.isMeta) { continue; }
 			if (entry.type === 'user' && msg.role === 'user') {
 				const c = msg.content;
 				if (typeof c === 'string' && c) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// CSM-VERSION: 0.6.7
+// CSM-VERSION: 0.6.8
 /**
  * CSM session-summary.js — Stop フック用スクリプト
  *
@@ -114,6 +114,8 @@ function extractSessionContent(jsonlPath) {
 	for (const line of lines) {
 		try {
 			const obj = JSON.parse(line);
+			// CC 2.1.332+: 中継テキスト（isSynthetic）とスキル展開等（isMeta）は利用者の発言ではない
+			if (obj.isSynthetic || (obj.message && obj.message.isSynthetic) || obj.isMeta) continue;
 
 			// ユーザーメッセージ
 			if ((obj.type === 'human' || obj.type === 'user') && obj.message && obj.message.content) {
@@ -224,6 +226,7 @@ function generateFallbackSummary(jsonlPath) {
 	for (const line of lines) {
 		try {
 			const obj = JSON.parse(line);
+			if (obj.isSynthetic || (obj.message && obj.message.isSynthetic) || obj.isMeta) continue;
 			if ((obj.type === 'human' || obj.type === 'user') && obj.message && obj.message.content) {
 				const text = typeof obj.message.content === 'string' ? obj.message.content : '';
 				if (text.length > 5 && !text.startsWith('<system-reminder>')) {
