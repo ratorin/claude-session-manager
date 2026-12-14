@@ -439,6 +439,14 @@ export async function writeAgentFile(def: Partial<AgentDefinition> & { name: str
 		? extractUnmanagedFrontmatterLines(existingRaw, MANAGED_FRONTMATTER_KEYS)
 		: [];
 	const frontmatter = buildFrontmatter(def, carriedOver);
+	// v0.6.9: CC 2.1.340 から frontmatter が 64KB を超える定義は読み込まれない。保存はするが知らせる
+	const fmBytes = Buffer.byteLength(frontmatter, 'utf-8');
+	if (fmBytes > FRONTMATTER_MAX_BYTES) {
+		void vscode.window?.showWarningMessage?.(
+			`エージェント「${def.name}」の frontmatter（--- で囲まれた先頭部分）が ${Math.round(fmBytes / 1024)}KB あり、` +
+			'64KB を超えています。Claude Code 2.1.340 以降はこの定義を読み込みません。長い説明は本文に移してください。',
+		);
+	}
 	// v0.6.8: 改行は LF のみで書く。CC 2.1.332 以前は CRLF のファイルで、引用符なしのコロンや glob を含む
 	//   ヘッダー（name / paths 等）が無視される不具合があった（2.1.333 で修正）。古い CC でも確実に読めるようにする
 	const content = toLf(frontmatter + '\n' + body);
@@ -472,6 +480,9 @@ export async function deleteAgentFile(name: string): Promise<boolean> {
 		return false;
 	}
 }
+
+/** v0.6.9: Claude Code 2.1.340 が読み込む frontmatter の上限（これを超える定義は無視される） */
+export const FRONTMATTER_MAX_BYTES = 64 * 1024;
 
 /** 改行を LF にそろえる（CRLF・単独 CR を LF に） */
 export function toLf(text: string): string {

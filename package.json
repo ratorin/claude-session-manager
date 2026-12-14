@@ -2,7 +2,7 @@
 	"name": "claude-session-manager",
 	"displayName": "Claude Session Manager — 会話履歴・エージェント運用",
 	"description": "Claude Code の会話履歴・メモリ・マルチエージェント運用を管理する VS Code 拡張機能。ブックマーク、タグ、検索、組織図、大容量セッションの高速ビューワー、利用制限モニターに対応。",
-	"version": "0.6.8",
+	"version": "0.6.9",
 	"publisher": "ratorin",
 	"engines": {
 		"vscode": "^1.85.0"
@@ -201,6 +201,23 @@
 			}
 		],
 		"commands": [
+			{
+				"command": "claudeManager.showSessionsFloat",
+				"title": "会話一覧をフロート表示",
+				"icon": "$(multiple-windows)",
+				"category": "Claude Session Manager"
+			},
+			{
+				"command": "claudeManager.openOfficialBookmark",
+				"title": "ブックマークした応答を開く",
+				"category": "Claude Session Manager"
+			},
+			{
+				"command": "claudeManager.refreshOfficialBookmarks",
+				"title": "Claude Code のブックマークを読み直す",
+				"icon": "$(refresh)",
+				"category": "Claude Session Manager"
+			},
 			{
 				"command": "claudeManager.removeAllHooks",
 				"title": "すべての CSM フックを削除（アンインストール準備）",
@@ -662,7 +679,18 @@
 			}
 		],
 		"menus": {
+			"commandPalette": [
+				{
+					"command": "claudeManager.openOfficialBookmark",
+					"when": "false"
+				}
+			],
 			"view/title": [
+				{
+					"command": "claudeManager.showSessionsFloat",
+					"when": "view == claudeSessions",
+					"group": "navigation@0"
+				},
 				{
 					"command": "claudeManager.refreshSessions",
 					"when": "view == claudeSessions",
@@ -1221,6 +1249,21 @@
 						"type": "boolean",
 						"default": true,
 						"description": "日付グループを『今日 / 昨日』のみ初期展開し、それ以前は折り畳みで表示します。OFF にすると従来どおり全展開になります"
+					},
+					"claudeManager.sessionsFloat.newWindow": {
+						"type": "boolean",
+						"default": true,
+						"markdownDescription": "「会話一覧をフロート表示」で、会話一覧を別ウィンドウ（補助ウィンドウ）に出します。OFF にすると普通のタブで開きます。別ウィンドウに出せないエディタでは、この設定に関係なくタブで開きます。"
+					},
+					"claudeManager.sessionsFloat.compact": {
+						"type": "boolean",
+						"default": true,
+						"description": "フロート表示の別ウィンドウをコンパクト表示（タイトルバーやタブを省いた小さな窓）にします"
+					},
+					"claudeManager.sessionsFloat.alwaysOnTop": {
+						"type": "boolean",
+						"default": true,
+						"description": "フロート表示の別ウィンドウを常に最前面に表示します"
 					},
 					"claudeManager.sessions.hideEmptySessions": {
 						"type": "boolean",

@@ -798,7 +798,7 @@ function extractFromTailLines(lines: string[], state: {
 // 軽量パース：先頭32KB + 末尾32KBのみ読み取り（非同期・fdリーク対策済み）
 // HEAD_BYTESを大きめに取る理由: ECC hookやdeferred_tools_delta、attachment行が先頭に
 // 大量に挿入されるため、16KBでは最初のuserメッセージまで到達しないケースがある
-async function parseSessionQuick(filePath: string): Promise<ParsedSession | null> {
+export async function parseSessionQuick(filePath: string): Promise<ParsedSession | null> {
 	try {
 		const HEAD_BYTES = 32768;
 		const TAIL_BYTES = 32768;

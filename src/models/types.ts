@@ -71,6 +71,8 @@ export interface ParsedSession {
 	// v0.6.8: 利用者の発言が 1 件でもあるか（/model を開いただけ等は false）。
 	//   大きいファイルで先頭・末尾にしか読んでおらず見つからない場合は undefined（不明＝隠さない）
 	hasUserUtterance?: boolean;
+	// v0.6.9: Claude Code 公式拡張で応答に付けたブックマークの件数（読み取りのみ・CSM のブックマークとは別）
+	officialBookmarkCount?: number;
 	agentId?: string;            // agent固有ID（agent-a{HASH}）
 	agentType?: string;          // Explore, general-purpose, Plan, claude-code-guide
 	agentDescription?: string;   // meta.jsonのdescription

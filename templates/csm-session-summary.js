@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// CSM-VERSION: 0.6.8
+// CSM-VERSION: 0.6.9
 /**
  * CSM session-summary.js — Stop フック用スクリプト
  *
@@ -67,6 +67,32 @@ function extractSessionId() {
 	} catch (e) { /* skip */ }
 	// 環境変数フォールバック
 	return process.env.SESSION_ID || process.env.CLAUDE_SESSION_ID || null;
+}
+
+// ── フック入力（Stop）のオブジェクト。読めなければ {} ──────────────
+function parseHookInput() {
+	try {
+		const obj = JSON.parse(stdinData);
+		return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+	} catch (e) {
+		return {};
+	}
+}
+
+// Claude Code 2.1.345+ の model / context_window.context_window_size を「モデル名・1M」の形に。無ければ空文字
+function describeModel(input) {
+	const m = input && input.model;
+	let name = '';
+	if (typeof m === 'string') { name = m; }
+	else if (m && typeof m === 'object') { name = String(m.id || m.display_name || ''); }
+	name = name.replace(/[\r\n]/g, ' ').trim().slice(0, 80);
+	const cw = input && input.context_window;
+	const size = cw && typeof cw === 'object' ? Number(cw.context_window_size) : NaN;
+	let sizeLabel = '';
+	if (Number.isFinite(size) && size > 0) {
+		sizeLabel = size >= 1000000 ? (+(size / 1000000).toFixed(1)) + 'M' : Math.round(size / 1000) + 'K';
+	}
+	return [name, sizeLabel].filter(Boolean).join('・');
 }
 
 // ── JSONL ファイル検索 ─────────────────────
@@ -550,7 +576,9 @@ function main() {
 		const recheckIsAuto = recheck.startsWith('[自動要約]') || recheck.startsWith('[自動要約（簡易）]');
 		if (recheck.trim() && !recheckIsAuto) return;
 
-		const label = isAI ? '[自動要約]' : '[自動要約（簡易）]';
+		// 先頭は '[自動要約]' / '[自動要約（簡易）]' のまま（自動要約かどうかの判定に使う）。モデル名は同じ行に続ける
+		const modelLabel = describeModel(parseHookInput());
+		const label = (isAI ? '[自動要約]' : '[自動要約（簡易）]') + (modelLabel ? '（' + modelLabel + '）' : '');
 		const nextNotes = Object.assign({}, notes);
 		nextNotes[sessionId] = label + '\n' + summary;
 		const next = Object.assign({}, data, { notes: nextNotes });
@@ -613,6 +641,7 @@ if (require.main === module) {
 		releaseLock: releaseLock,
 		lockHeldBy: lockHeldBy,
 		validateManagerData: validateManagerData,
+		describeModel: describeModel,
 		shapeOf: shapeOf,
 		findShrunkSections: findShrunkSections,
 		LOCK_FILE: LOCK_FILE,

@@ -1,6 +1,9 @@
 import * as vscode from 'vscode';
 import { SessionTreeProvider, SessionDecorationProvider } from './providers/sessionTreeProvider';
 import { BookmarkTreeProvider } from './providers/bookmarkTreeProvider';
+import { setupOfficialBookmarks } from './commands/officialBookmarkCommands';
+import { getSharedOfficialBookmarkStore } from './services/officialBookmarks';
+import { registerSessionFloatCommands } from './panels/sessionFloatPanel';
 import { TagTreeProvider } from './providers/tagTreeProvider';
 import { MemoryTreeProvider } from './providers/memoryTreeProvider';
 import { AgentTreeProvider, AgentDecorationProvider } from './providers/agentTreeProvider';
@@ -152,13 +155,21 @@ export function activate(context: vscode.ExtensionContext) {
 
 	// TreeViewプロバイダーを作成
 	const sessionProvider = new SessionTreeProvider();
-	const bookmarkProvider = new BookmarkTreeProvider(() => sessionProvider.getAllParentSessions(), sessionProvider);
+	const bookmarkProvider = new BookmarkTreeProvider(
+		() => sessionProvider.getAllParentSessions(),
+		sessionProvider,
+		() => getSharedOfficialBookmarkStore(),
+	);
+	// v0.6.9: Claude Code 公式の応答ブックマーク（読み取りのみ）を読み込み・監視する
+	setupOfficialBookmarks(context, { sessionProvider, bookmarkProvider });
 	const tagProvider = new TagTreeProvider(() => sessionProvider.getSessions());
 	const memoryProvider = new MemoryTreeProvider();
 	const sessionDecoProvider = new SessionDecorationProvider();
 	// AgentWatcher: PIDベース監視 + サブエージェント検出を統合
 	const agentWatcher = new AgentWatcher();
 	context.subscriptions.push(agentWatcher);
+	// v0.6.9: 会話一覧のフロート表示（データは sessionProvider と agentWatcher の結果を使い回す）
+	registerSessionFloatCommands(context, sessionProvider, (sid) => agentWatcher.getSessionStatus(sid));
 
 	// T2.16: claudeManager.agents.showOtherProjects 設定から初期状態を読み込む
 	const showOtherProjectsInit = vscode.workspace.getConfiguration('claudeManager').get<boolean>('agents.showOtherProjects', true);

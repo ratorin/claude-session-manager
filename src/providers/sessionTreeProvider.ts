@@ -6,6 +6,7 @@ import { getModelChar, getModelIconAndColor } from '../models/modelCatalog';
 import { isContainedIn } from '../utils/pathUtils';
 import * as dataStore from '../models/dataStore';
 import { shouldHideEmptySession } from '../utils/userUtterance';
+import { getSharedOfficialBookmarkStore } from '../services/officialBookmarks';
 
 // 日付グループヘッダー
 // v0.5.17 §4-6: 設定 `claudeManager.sessions.expandRecentDateGroupsOnly` (既定 true) が有効なら
@@ -153,10 +154,12 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<TreeNode>, v
 		this.subagentMap.clear();
 		const parentSessions: ParsedSession[] = [];
 
+		const officialStore = getSharedOfficialBookmarkStore();
 		for (const session of allSessions) {
 			if (customNames[session.id]) {
 				session.customName = customNames[session.id];
 			}
+			session.officialBookmarkCount = officialStore?.countForSession(session.id) ?? 0;
 			if (session.isSidechain && session.parentSessionId) {
 				// 子エージェント: 親IDでグループ化
 				const children = this.subagentMap.get(session.parentSessionId) || [];
@@ -200,6 +203,20 @@ export class SessionTreeProvider implements vscode.TreeDataProvider<TreeNode>, v
 		}
 		// ロード完了を通知（bookmark/tagプロバイダーが最新データでリフレッシュできるように）
 		this._onDidRefresh.fire();
+	}
+
+	/** v0.6.9: 公式ブックマークが変わったとき、読み込み済みの会話の件数だけ付け直して描き直す（ファイルは読み直さない） */
+	refreshOfficialBookmarkCounts(): void {
+		const store = getSharedOfficialBookmarkStore();
+		for (const s of this.allParentSessions) {
+			s.officialBookmarkCount = store?.countForSession(s.id) ?? 0;
+		}
+		this._onDidChangeTreeData.fire(undefined);
+	}
+
+	/** v0.6.9: フロート表示用。今の一覧（絞り込み・非表示の適用後）と稼働中の ID */
+	getVisibleSessionsSnapshot(): { sessions: ParsedSession[]; liveIds: Set<string> } {
+		return { sessions: [...this.sessions], liveIds: new Set(this.liveSessionIds) };
 	}
 
 	/** v0.6.8: 隠したセッションの件数（直近の読み込み時点） */
@@ -642,6 +659,10 @@ export class SessionItem extends vscode.TreeItem {
 				tags: tagStr,
 			};
 			this.description = fields.map((k) => fieldMap[k] || '').filter(Boolean).join(' ');
+			// v0.6.9: Claude Code 公式拡張で応答に付けたブックマークの件数
+			if (session.officialBookmarkCount && session.officialBookmarkCount > 0) {
+				this.description = `${this.description} 🔖${session.officialBookmarkCount}`.trim();
+			}
 		}
 
 		// ツールチップ

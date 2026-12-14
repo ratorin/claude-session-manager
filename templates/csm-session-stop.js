@@ -16,6 +16,25 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
+/**
+ * Claude Code 2.1.345+ の Stop フック入力の model / context_window.context_window_size を「モデル名・1M」の形にする。
+ * model は文字列のことも { id, display_name } のこともある。どちらも無ければ空文字（古い CC でも壊れない）。
+ */
+function describeModel(input) {
+	const m = input && input.model;
+	let name = '';
+	if (typeof m === 'string') { name = m; }
+	else if (m && typeof m === 'object') { name = String(m.id || m.display_name || ''); }
+	name = name.replace(/[\r\n]/g, ' ').trim().slice(0, 80);
+	const cw = input && input.context_window;
+	const size = cw && typeof cw === 'object' ? Number(cw.context_window_size) : NaN;
+	let sizeLabel = '';
+	if (Number.isFinite(size) && size > 0) {
+		sizeLabel = size >= 1000000 ? `${+(size / 1000000).toFixed(1)}M` : `${Math.round(size / 1000)}K`;
+	}
+	return [name, sizeLabel].filter(Boolean).join('・');
+}
+
 function main() {
 	let input;
 	try {
@@ -143,8 +162,11 @@ function main() {
 	const continuingSuffix = bgTasks > 0 || cronTasks > 0
 		? ` (background tasks ${bgTasks + cronTasks} 件継続中)`
 		: '';
+	// Claude Code 2.1.345+: input.model / input.context_window.context_window_size（無ければ付けない）
+	const modelLabel = describeModel(input);
+	const modelSuffix = modelLabel ? ` ${modelLabel}` : '';
 	const summary = parts.slice(-4).join('\n');
-	const entryText = `\n### ${dateStr} ${timeStr} (セッション終了時自動記録${elapsedSuffix}${continuingSuffix})\n${summary}\n`;
+	const entryText = `\n### ${dateStr} ${timeStr} (セッション終了時自動記録${elapsedSuffix}${continuingSuffix}${modelSuffix})\n${summary}\n`;
 
 	try {
 		fs.appendFileSync(historyPath, entryText, 'utf-8');
@@ -171,4 +193,9 @@ function main() {
 	}
 }
 
-main();
+if (require.main === module) {
+	main();
+} else {
+	// 単体テスト用（フックとしての動作には影響しない）
+	module.exports = { describeModel };
+}

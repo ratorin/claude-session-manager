@@ -9,6 +9,7 @@ import * as dataStore from '../models/dataStore';
 import { generateModelCss } from '../models/modelCatalog';
 import { translateWorkDirPath } from '../utils/agentUtils';
 import { openSessionInClaudeSmart } from '../commands/openInClaudeHelper';
+import { getSharedOfficialBookmarkStore } from '../services/officialBookmarks';
 
 // ガバナンスイベントの型
 interface GovernanceEvent {
@@ -142,6 +143,23 @@ let currentTailOffset: number = 0;         // 「以前のメッセージ」取�
 let currentTotalBytes: number = 0;
 let currentHasOlder: boolean = false;
 let currentShowThinking: boolean = false;
+// v0.6.9: 表示中の会話で Claude Code 公式拡張がブックマークした応答の uuid（🔖 表示用）
+let currentOfficialUuids: Set<string> = new Set();
+// 開いたときにスクロールして強調する応答（公式ブックマークから開いた場合）
+let currentFocusUuid: string | undefined;
+// 古いメッセージを読み足して探す上限（1 回あたり preview.initialMessages 件。描画が重くなりすぎないように）
+const FOCUS_SEARCH_MAX_ROUNDS = 50;
+
+function officialUuidsFor(sessionId: string): Set<string> {
+	return getSharedOfficialBookmarkStore()?.getUuidsForSession(sessionId) ?? new Set();
+}
+
+/** v0.6.9: 公式ブックマークが変わったとき、開いている会話ビューアの 🔖 を付け直す */
+export function refreshOfficialBookmarkMarks(): void {
+	if (!previewPanel || !currentSession) { return; }
+	currentOfficialUuids = officialUuidsFor(currentSession.id);
+	void previewPanel.webview.postMessage({ type: 'officialBookmarks', uuids: [...currentOfficialUuids] });
+}
 
 // プレビュー中のタブタイトルを更新
 export function updatePreviewTitle(title: string): void {
@@ -151,10 +169,18 @@ export function updatePreviewTitle(title: string): void {
 }
 
 // 会話プレビューパネル
-export async function showSessionPreview(session: ParsedSession, context: vscode.ExtensionContext, showThinking: boolean = false): Promise<void> {
+export interface SessionPreviewOptions {
+	/** v0.6.9: 開いたらこの uuid の応答までスクロールして強調する（公式ブックマークから開く場合） */
+	focusUuid?: string;
+}
+
+export async function showSessionPreview(session: ParsedSession, context: vscode.ExtensionContext, showThinking: boolean = false, options: SessionPreviewOptions = {}): Promise<void> {
 	// v0.5.20: 遅延読み込み — 初期表示は末尾 N 件のみ（既定 200）。設定 claudeManager.preview.initialMessages で変更可。
 	const cfg = vscode.workspace.getConfiguration('claudeManager');
 	const initialMessages = cfg.get<number>('preview.initialMessages', 200);
+	// v0.6.9: 強調する応答はこの呼び出しの中だけで持つ（連続で開いたときに前の値と混ざらないよう、描画の直前にだけモジュール変数へ入れる）
+	//   uuid はスクリプト・セレクタに埋め込むので形を確かめる（公式ファイル由来の外部データ）
+	let focusUuid = options.focusUuid && /^[A-Za-z0-9-]{1,64}$/.test(options.focusUuid) ? options.focusUuid : undefined;
 	const tailResult = await loadSessionTail(session.filePath, initialMessages, showThinking);
 	if (!tailResult || !tailResult.session) {
 		// フォールバック: tail 経路が失敗 or 極小ファイル → 従来経路
@@ -173,6 +199,25 @@ export async function showSessionPreview(session: ParsedSession, context: vscode
 	const fullSession = currentFullSession!;
 	currentShowThinking = showThinking;
 
+	// v0.6.9: 強調したい応答が末尾の読み込み範囲に無ければ、見つかるまで古い方を読み足す
+	if (focusUuid) {
+		let rounds = 0;
+		while (!fullSession.messages.some((m) => m.uuid === focusUuid) && currentHasOlder && rounds < FOCUS_SEARCH_MAX_ROUNDS) {
+			const older = await loadOlderMessages(session.filePath, currentTailOffset, initialMessages, showThinking);
+			if (!older) { break; }
+			currentTailOffset = older.newOffset;
+			currentHasOlder = !older.reachedHead;
+			fullSession.messages = [...older.messages, ...fullSession.messages];
+			rounds++;
+		}
+		if (!fullSession.messages.some((m) => m.uuid === focusUuid)) {
+			void vscode.window.showInformationMessage(currentHasOlder
+				? 'ブックマークした応答は、表示している範囲より前にあります。「以前のメッセージを読み込む」で読み足してください'
+				: 'ブックマークした応答の本文が見つかりません（圧縮・巻き戻し・削除などで会話から消えた可能性があります）');
+			focusUuid = undefined;
+		}
+	}
+
 	const note = await dataStore.getNote(session.id);
 	const tags = await dataStore.getTagsForSession(session.id);
 	const title = `💬 ${session.customName || session.claudeTitle || session.firstMessage.substring(0, 30)}`;
@@ -181,10 +226,14 @@ export async function showSessionPreview(session: ParsedSession, context: vscode
 
 	// セッション情報をモジュール変数に保持（ハンドラーから参照）
 	currentSession = session;
+	// v0.6.9: 🔖 と強調はここで確定させる（描画のあとは強調を消し、タグ操作などの再描画で再びジャンプしない）
+	currentOfficialUuids = officialUuidsFor(session.id);
+	currentFocusUuid = focusUuid;
 
 	if (previewPanel) {
 		previewPanel.title = title;
 		previewPanel.webview.html = getSessionHtml(fullSession, note, tags, agent, govEvents);
+		currentFocusUuid = undefined;
 		previewPanel.reveal(vscode.ViewColumn.One);
 	} else {
 		previewPanel = vscode.window.createWebviewPanel(
@@ -194,6 +243,7 @@ export async function showSessionPreview(session: ParsedSession, context: vscode
 			{ enableScripts: true }
 		);
 		previewPanel.webview.html = getSessionHtml(fullSession, note, tags, agent, govEvents);
+		currentFocusUuid = undefined;
 		previewPanel.onDidDispose(() => {
 			previewPanel = undefined;
 			currentSession = null;
@@ -368,8 +418,11 @@ function renderMessage(msg: SimpleMessage, _idx: number, maxBytes: number): stri
 			? `<span class="truncated-note" title="uuid が無いため全文取得不可">…以降省略（${formatBytes(byteLen)}）</span>`
 			: '');
 	const uuidAttr = msg.uuid ? ` data-msg-uuid="${escapeHtml(msg.uuid)}"` : '';
-	return `<div class="message ${roleClass}${toolClass}"${uuidAttr}>
+	// v0.6.9: Claude Code 公式拡張でブックマークした応答に 🔖（印は常に置き、表示はクラスで切り替える）
+	const bookmarkedClass = msg.uuid && currentOfficialUuids.has(msg.uuid) ? ' official-bookmark' : '';
+	return `<div class="message ${roleClass}${toolClass}${bookmarkedClass}"${uuidAttr}>
 		<div class="message-header">
+			<span class="ob-mark" title="Claude Code でブックマークした応答">🔖</span>
 			<span class="role">${roleLabel}</span>
 			${modelTag}
 			<span class="time">${time}</span>
@@ -623,6 +676,18 @@ function getSessionHtml(session: ParsedSession, note: string, tags: string[], ag
 	.message.user {
 		background: var(--vscode-textBlockQuote-background);
 		margin-left: 40px;
+	}
+	/* v0.6.9: Claude Code 公式拡張でブックマークした応答 */
+	.message .ob-mark { display: none; margin-right: 4px; }
+	.message.official-bookmark .ob-mark { display: inline; }
+	.message.official-bookmark { border-left: 3px solid var(--vscode-charts-yellow, #e2c08d); }
+	.message.focus-highlight {
+		outline: 2px solid var(--vscode-focusBorder);
+		animation: csm-focus-flash 1.6s ease-out 2;
+	}
+	@keyframes csm-focus-flash {
+		0% { box-shadow: 0 0 0 6px rgba(226, 192, 141, 0.55); }
+		100% { box-shadow: 0 0 0 0 rgba(226, 192, 141, 0); }
 	}
 	/* v0.6.8: 中継テキスト（isSynthetic）は利用者の発言と見分けられるよう控えめに */
 	.message.user.relayed {
@@ -931,8 +996,15 @@ function getSessionHtml(session: ParsedSession, note: string, tags: string[], ag
 			});
 		});
 
-		// 最後のメッセージにスクロール
+		// 最後のメッセージにスクロール（v0.6.9: 公式ブックマークから開いたときはその応答へ）
+		const FOCUS_UUID = ${JSON.stringify(currentFocusUuid ?? '')};
 		window.addEventListener('load', () => {
+			const focusEl = FOCUS_UUID ? document.querySelector('.message[data-msg-uuid="' + FOCUS_UUID + '"]') : null;
+			if (focusEl) {
+				focusEl.scrollIntoView({ block: 'center' });
+				focusEl.classList.add('focus-highlight');
+				return;
+			}
 			const msgs = document.querySelectorAll('.message');
 			if (msgs.length > 0) {
 				msgs[msgs.length - 1].scrollIntoView();
@@ -985,6 +1057,12 @@ function getSessionHtml(session: ParsedSession, note: string, tags: string[], ag
 				if (contentEl) { contentEl.innerHTML = m.contentHtml; }
 				const btn = target.querySelector('.show-full-btn');
 				if (btn) { btn.remove(); }
+			} else if (m.type === 'officialBookmarks') {
+				// v0.6.9: Claude Code 側でブックマークが増減したら 🔖 を付け直す
+				const set = new Set(m.uuids || []);
+				document.querySelectorAll('.message[data-msg-uuid]').forEach((el) => {
+					el.classList.toggle('official-bookmark', set.has(el.getAttribute('data-msg-uuid')));
+				});
 			}
 		});
 	</script>

@@ -663,6 +663,12 @@ export class AgentWatcher implements vscode.Disposable {
 		return new Set(this.liveSessionIds);
 	}
 
+	// v0.6.9: 稼働中セッションの公式 status（sessions/*.json の busy / idle 等）。会話一覧のフロート表示用
+	getSessionStatus(sessionId: string): { status?: string; updatedAt?: number } | undefined {
+		const meta = this.sessionMetaMap.get(sessionId);
+		return meta ? { status: meta.status, updatedAt: meta.statusUpdatedAt } : undefined;
+	}
+
 	// ライブセッションのセッションID→cwd マップを取得（agentLiveTreeProvider 連携用）
 	getLiveSessionCwdMap(): Map<string, string> {
 		return new Map(this.sessionCwdMap);

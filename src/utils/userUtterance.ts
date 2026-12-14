@@ -73,10 +73,39 @@ export interface UserEntryClassification {
 	text: string;
 }
 
+/**
+ * v0.6.9: 他のセッションから届いたメッセージ（SendMessage）か。
+ * 実データでは `type:"user"`・`isMeta:true`・`origin:{kind:"peer", name, body, …}` の形で、本文は
+ * 「Another Claude session sent a message:\n<cross-session-message from=…>」。
+ * isMeta が付いているが、会話の中身なので発言として数える（CC 2.1.339 で直った「一覧から消える」と同じ誤りを避ける）。
+ */
+export function peerMessageText(entry: Record<string, unknown>): string | undefined {
+	const origin = entry.origin;
+	if (isRecord(origin) && origin.kind === 'peer') {
+		const from = typeof origin.name === 'string' && origin.name ? origin.name : '他のセッション';
+		const body = typeof origin.body === 'string' ? origin.body : '';
+		const first = body.split('\n').map((l) => l.trim()).find((l) => l.length > 0) ?? '';
+		return `📨 ${from}: ${first}`.trim();
+	}
+	const msg = isRecord(entry.message) ? entry.message : {};
+	const { text } = textBlocks(msg.content);
+	// origin が無い形への備え。利用者がこの機能を話題にして貼った発言を誤って 📨 にしないよう、
+	// isMeta が付いているか、本文が Claude Code の定型文で始まるときだけ
+	const looksRelayed = entry.isMeta === true || /^\s*Another Claude session sent a message/.test(text);
+	if (looksRelayed && text.includes('<cross-session-message')) {
+		const inner = text.replace(/^[\s\S]*?<cross-session-message[^>]*>/, '').replace(/<\/cross-session-message>[\s\S]*$/, '');
+		const first = inner.split('\n').map((l) => l.trim()).find((l) => l.length > 0) ?? '';
+		return `📨 ${first}`.trim();
+	}
+	return undefined;
+}
+
 /** JSONL の 1 行（パース済み）を分類する */
 export function classifyUserEntry(entry: Record<string, unknown>): UserEntryClassification {
 	if (entry.type !== 'user') { return { kind: 'not-user', text: '' }; }
 	if (isSyntheticEntry(entry)) { return { kind: 'synthetic', text: '' }; }
+	const peer = peerMessageText(entry);
+	if (peer !== undefined) { return { kind: 'utterance', text: peer }; }
 	if (entry.isMeta === true) { return { kind: 'meta', text: '' }; }
 	if (entry.isCompactSummary === true) { return { kind: 'compact-summary', text: '' }; }
 
